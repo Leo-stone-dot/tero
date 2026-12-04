@@ -88,7 +88,13 @@ func (self Instr) Disassemble() string {
 	case OP_seek:
 		fallthrough
 	case OP_struct_mark_tag:
+		fallthrough
+	case OP_struct_mark_inline:
+		fallthrough
+	case OP_struct_require_inline:
 		return fmt.Sprintf("%-18s%d", self.Op, self.Iv)
+	case OP_struct_bitmap_inline:
+		return fmt.Sprintf("%-18s%#x", self.Op, uint64(self.Iv))
 	case OP_type:
 		return fmt.Sprintf("%-18s%d", self.Op, self.Tx)
 	case OP_deref:
@@ -478,8 +484,17 @@ func (self *Compiler) compileStruct(p *Program, sp int, vt *defs.Type) {
 	p.use(sp)
 	p.add(OP_make_state)
 
-	/* allocate bitmap for required fields, if needed */
-	if sort.Ints(req); len(req) != 0 {
+	// A struct frame can track required fields in its counter slot if
+	// their IDs fit in one bitmap word. Lists and maps use their own frames.
+	sort.Ints(req)
+	inlineRequired := len(req) != 0 && req[0]/64 == req[len(req)-1]/64
+	if inlineRequired {
+		var remaining int64
+		for _, id := range req {
+			remaining |= int64(1) << (id % 64)
+		}
+		p.i64(OP_struct_bitmap_inline, remaining)
+	} else if len(req) != 0 {
 		p.tab(OP_struct_bitmap, req)
 	}
 
@@ -510,7 +525,11 @@ func (self *Compiler) compileStruct(p *Program, sp int, vt *defs.Type) {
 
 		/* mark the field as seen, if needed */
 		if fv.Spec == defs.Required {
-			p.i64(OP_struct_mark_tag, int64(fv.ID))
+			if inlineRequired {
+				p.i64(OP_struct_mark_inline, int64(fv.ID%64))
+			} else {
+				p.i64(OP_struct_mark_tag, int64(fv.ID))
+			}
 		}
 
 		/* seek to the field */
@@ -538,7 +557,11 @@ func (self *Compiler) compileStruct(p *Program, sp int, vt *defs.Type) {
 	}
 
 	/* check all the required fields */
-	p.req(OP_struct_require, vt.S, req)
+	if inlineRequired {
+		p.ins(mkins(OP_struct_require_inline, 0, 0, 0, int64(req[0]/64), nil, vt.S, nil))
+	} else {
+		p.req(OP_struct_require, vt.S, req)
+	}
 	p.add(OP_drop_state)
 }
 

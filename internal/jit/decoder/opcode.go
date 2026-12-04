@@ -49,10 +49,13 @@ const (
 	OP_struct_skip
 	OP_struct_ignore
 	OP_struct_bitmap
+	OP_struct_bitmap_inline
 	OP_struct_switch
 	OP_struct_require
+	OP_struct_require_inline
 	OP_struct_is_stop
 	OP_struct_mark_tag
+	OP_struct_mark_inline
 	OP_struct_read_type
 	OP_struct_check_type
 	OP_make_state
@@ -104,6 +107,10 @@ var _OpNames = [256]string{
 	OP_defer:             "defer",
 	OP_goto:              "goto",
 	OP_halt:              "halt",
+
+	OP_struct_bitmap_inline:  "struct_bitmap_inline",
+	OP_struct_require_inline: "struct_require_inline",
+	OP_struct_mark_inline:    "struct_mark_inline",
 }
 
 var _OpBranches = [256]bool{

@@ -21,9 +21,56 @@ import (
 	"unsafe"
 
 	"github.com/cloudwego/frugal/internal/jit/rt"
+	"github.com/cloudwego/gopkg/protocol/thrift"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDecoder_RequiredBitmapWords(t *testing.T) {
+	type oneWord struct {
+		First int16 `frugal:"64,required,i16"`
+		Last  int16 `frugal:"127,required,i16"`
+	}
+	type twoWords struct {
+		First int16 `frugal:"1,required,i16"`
+		Last  int16 `frugal:"127,required,i16"`
+	}
+
+	makeWire := func(fields ...int16) []byte {
+		var buf []byte
+		for _, id := range fields {
+			buf = thrift.Binary.AppendFieldBegin(buf, thrift.I16, id)
+			buf = thrift.Binary.AppendI16(buf, id)
+		}
+		return thrift.Binary.AppendFieldStop(buf)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		target    interface{}
+		expected  interface{}
+		firstID   int16
+		firstMiss string
+	}{
+		{"one word", new(oneWord), &oneWord{64, 127}, 64, "missing required field 64"},
+		{"two words", new(twoWords), &twoWords{1, 127}, 1, "missing required field 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := makeWire(127, tc.firstID, tc.firstID)
+			n, err := DecodeObject(wire, tc.target)
+			require.NoError(t, err)
+			require.Equal(t, len(wire), n)
+			require.Equal(t, tc.expected, tc.target)
+
+			_, err = DecodeObject(makeWire(127), tc.target)
+			require.ErrorContains(t, err, tc.firstMiss)
+			_, err = DecodeObject(makeWire(tc.firstID), tc.target)
+			require.ErrorContains(t, err, "missing required field 127")
+			_, err = DecodeObject(wire, tc.target)
+			require.NoError(t, err)
+		})
+	}
+}
 
 func TestDecoder_Decode(t *testing.T) {
 	var v TranslatorTestStruct

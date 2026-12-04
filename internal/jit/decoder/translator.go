@@ -207,6 +207,10 @@ var translators = [256]func(*hir.Builder, Instr){
 	OP_defer:             translate_OP_defer,
 	OP_goto:              translate_OP_goto,
 	OP_halt:              translate_OP_halt,
+
+	OP_struct_bitmap_inline:  translate_OP_struct_bitmap_inline,
+	OP_struct_require_inline: translate_OP_struct_require_inline,
+	OP_struct_mark_inline:    translate_OP_struct_mark_inline,
 }
 
 func translate_OP_int(p *hir.Builder, v Instr) {
@@ -710,29 +714,20 @@ func translate_OP_struct_ignore(p *hir.Builder, _ Instr) {
 }
 
 func translate_OP_struct_bitmap(p *hir.Builder, v Instr) {
-	buf := newFieldBitmap()
-	buf.Clear()
-
-	/* add all the bits */
-	for _, i := range v.IntSeq() {
-		buf.Append(i)
-	}
-
 	/* allocate a new bitmap */
 	p.GCALL(F_newFieldBitmap).R0(TP)
 	p.ADDP(RS, ST, EP)
 	p.SP(TP, EP, FmOffset)
 
-	/* clear bits of required fields if any */
-	for i := int64(0); i < MaxBitmap; i++ {
-		if buf[i] != 0 {
-			p.SQ(hir.Rz, TP, i*8)
-		}
-	}
+	forEachRequiredWord(v.IntSeq(), func(word, _ int64) {
+		p.SQ(hir.Rz, TP, word*8)
+	})
+}
 
-	/* release the buffer */
-	buf.Clear()
-	buf.Free()
+func translate_OP_struct_bitmap_inline(p *hir.Builder, v Instr) {
+	p.ADDP(RS, ST, TP)
+	p.IQ(v.Iv, TR)
+	p.SQ(TR, TP, NbOffset)
 }
 
 func translate_OP_struct_switch(p *hir.Builder, v Instr) {
@@ -755,37 +750,44 @@ func translate_OP_struct_switch(p *hir.Builder, v Instr) {
 }
 
 func translate_OP_struct_require(p *hir.Builder, v Instr) {
-	buf := newFieldBitmap()
-	buf.Clear()
-
-	/* add all the bits */
-	for _, i := range v.IntSeq() {
-		buf.Append(i)
-	}
-
 	/* load the bitmap */
 	p.ADDP(RS, ST, EP)
 	p.LP(EP, FmOffset, TP)
 
-	/* test mask for each word if any */
-	for i := int64(0); i < MaxBitmap; i++ {
-		if buf[i] != 0 {
-			p.LQ(TP, i*8, TR)
-			p.ANDI(TR, buf[i], TR)
-			p.XORI(TR, buf[i], TR)
-			p.IQ(i, UR)
-			p.IP(v.Vt, ET)
-			p.BNE(TR, hir.Rz, LB_missing)
-		}
-	}
+	forEachRequiredWord(v.IntSeq(), func(word, mask int64) {
+		p.LQ(TP, word*8, TR)
+		p.ANDI(TR, mask, TR)
+		p.XORI(TR, mask, TR)
+		p.IQ(word, UR)
+		p.IP(v.Vt, ET)
+		p.BNE(TR, hir.Rz, LB_missing)
+	})
 
 	/* free the bitmap */
 	p.SP(hir.Pn, EP, FmOffset)
 	p.GCALL(F_FieldBitmap_Free).A0(TP)
+}
 
-	/* release the buffer */
-	buf.Clear()
-	buf.Free()
+func translate_OP_struct_require_inline(p *hir.Builder, v Instr) {
+	p.ADDP(RS, ST, TP)
+	p.LQ(TP, NbOffset, TR)
+	p.IQ(v.Iv, UR)
+	p.IP(v.Vt, ET)
+	p.BNE(TR, hir.Rz, LB_missing)
+}
+
+// forEachRequiredWord visits the non-empty words in a bitmap of sorted field IDs.
+func forEachRequiredWord(ids []int, visit func(word, mask int64)) {
+	word := int64(ids[0] / 64)
+	var mask int64
+	for _, id := range ids {
+		if next := int64(id / 64); next != word {
+			visit(word, mask)
+			word, mask = next, 0
+		}
+		mask |= int64(1) << (id % 64)
+	}
+	visit(word, mask)
 }
 
 func translate_OP_struct_is_stop(p *hir.Builder, v Instr) {
@@ -798,6 +800,13 @@ func translate_OP_struct_mark_tag(p *hir.Builder, v Instr) {
 	p.LQ(TP, v.Iv/64*8, TR)
 	p.BSI(TR, v.Iv%64, TR)
 	p.SQ(TR, TP, v.Iv/64*8)
+}
+
+func translate_OP_struct_mark_inline(p *hir.Builder, v Instr) {
+	p.ADDP(RS, ST, TP)
+	p.LQ(TP, NbOffset, TR)
+	p.ANDI(TR, ^(int64(1) << v.Iv), TR)
+	p.SQ(TR, TP, NbOffset)
 }
 
 func translate_OP_struct_read_type(p *hir.Builder, _ Instr) {
