@@ -22,6 +22,7 @@ import (
 	"math/bits"
 	"reflect"
 	"sort"
+	"strconv"
 	"sync/atomic"
 
 	"github.com/cloudwego/frugal/internal/jit/atm/abi"
@@ -281,7 +282,7 @@ type CodeGen struct {
 	defs []_DeferBlock
 	stab []_SwitchTable
 	abix _CodeGenExtension
-	jmps map[string]*x86_64.Label
+	jmps map[*hir.Ir]*x86_64.Label
 	regs map[hir.Register]x86_64.Register64
 }
 
@@ -289,7 +290,7 @@ func CreateCodeGen(proto interface{}) *CodeGen {
 	return &CodeGen{
 		ctxt: newContext(proto),
 		arch: x86_64.DefaultArch,
-		jmps: make(map[string]*x86_64.Label),
+		jmps: make(map[*hir.Ir]*x86_64.Label),
 		regs: make(map[hir.Register]x86_64.Register64),
 	}
 }
@@ -321,7 +322,7 @@ func (self *CodeGen) Generate(s hir.Program, sp uintptr) *Func {
 		self.walloc(v, _OperandMask[v.Op])
 	}
 
-	/* argument space calculation */
+	/* Calculate argument space and reserve labels for branch targets. */
 	for v := s.Head; v != nil; v = v.Ln {
 		switch v.Op {
 		case hir.OP_gcall:
@@ -330,6 +331,16 @@ func (self *CodeGen) Generate(s hir.Program, sp uintptr) *Func {
 			self.ctxt.require(abi.ABI.GetLayout(hir.LookupCall(v.Iv).Id).Sp)
 		case hir.OP_bcopy:
 			self.ctxt.require(_M_memcpyargs)
+		case hir.OP_bsw:
+			for _, target := range v.Switch() {
+				if target != nil {
+					self.reserveLabel(target)
+				}
+			}
+		default:
+			if v.IsBranch() {
+				self.reserveLabel(v.Br)
+			}
 		}
 	}
 
@@ -448,7 +459,10 @@ func (self *CodeGen) later(ref *x86_64.Label, def func(*x86_64.Program)) {
 }
 
 func (self *CodeGen) translate(p *x86_64.Program, v *hir.Ir) {
-	if p.Link(self.to(v)); v.Op != hir.OP_nop {
+	if label := self.jmps[v]; label != nil {
+		p.Link(label)
+	}
+	if v.Op != hir.OP_nop {
 		if fp := translators[v.Op]; fp != nil {
 			fp(self, p, v)
 		} else {
@@ -568,28 +582,19 @@ func (self *CodeGen) r(reg hir.Register) x86_64.Register64 {
 }
 
 func (self *CodeGen) to(v *hir.Ir) *x86_64.Label {
-	return self.ref(fmt.Sprintf("_PC_%p", v))
+	return self.jmps[v]
+}
+
+func (self *CodeGen) reserveLabel(target *hir.Ir) {
+	if self.jmps[target] == nil {
+		self.jmps[target] = x86_64.CreateLabel("_branch_" + strconv.Itoa(len(self.jmps)))
+	}
 }
 
 func (self *CodeGen) tab(i int64) *_SwitchTable {
 	p := len(self.stab)
 	self.stab = append(self.stab, newSwitchTable(int(i)))
 	return &self.stab[p]
-}
-
-func (self *CodeGen) ref(s string) *x86_64.Label {
-	var k bool
-	var p *x86_64.Label
-
-	/* check for existence */
-	if p, k = self.jmps[s]; k {
-		return p
-	}
-
-	/* create a new label if not */
-	p = x86_64.CreateLabel(s)
-	self.jmps[s] = p
-	return p
 }
 
 func (self *CodeGen) i32(p *x86_64.Program, v *hir.Ir) interface{} {
