@@ -72,8 +72,9 @@ func (d *tDecoder) Decode(b []byte, base unsafe.Pointer, sd *structDesc, maxdept
 	if maxdepth == 0 {
 		return 0, errDepthLimitExceeded
 	}
+	var seen uint64
 	var bs *bitset
-	if len(sd.requiredFieldIDs) > 0 {
+	if len(sd.requiredFieldIDs) > 64 {
 		bs = bitsetPool.Get().(*bitset)
 		defer bitsetPool.Put(bs)
 		for _, f := range sd.requiredFieldIDs {
@@ -141,13 +142,17 @@ func (d *tDecoder) Decode(b []byte, base unsafe.Pointer, sd *structDesc, maxdept
 			}
 			i += n
 		}
+		seen |= f.requiredBit
 		if bs != nil {
 			bs.set(f.ID)
 		}
 	}
-	for _, fid := range sd.requiredFieldIDs {
-		if !bs.test(fid) {
-			return i, newRequiredFieldNotSetException(lookupFieldName(sd.rt, sd.GetField(fid).Offset))
+	if bs != nil || seen != sd.requiredMask {
+		for _, fid := range sd.requiredFieldIDs {
+			f := sd.GetField(fid)
+			if (bs != nil && !bs.test(fid)) || (bs == nil && seen&f.requiredBit == 0) {
+				return i, newRequiredFieldNotSetException(lookupFieldName(sd.rt, f.Offset))
+			}
 		}
 	}
 	if ufs != nil && ufs.Size() > 0 {

@@ -163,6 +163,7 @@ type structDesc struct {
 	fixedLenFieldSize int   // sum of f.EncodedSize() > 0
 	varLenFields      []int // maps to fields. list of fields that f.EncodedSize() <= 0
 	requiredFieldIDs  []uint16
+	requiredMask      uint64
 }
 
 func newStructDesc(t reflect.Type) (*structDesc, error) {
@@ -254,15 +255,20 @@ func (d *structDesc) fromDefsFields(ff []defs.Field) {
 			d.varLenFields = append(d.varLenFields, i)
 		}
 		if f.Spec == defs.Required {
+			// Assign bits by required-field order so sparse IDs fit in one word.
+			// Fields beyond that word are tracked by the pooled bitset.
+			f.requiredBit = uint64(1) << len(d.requiredFieldIDs)
+			d.requiredMask |= f.requiredBit
 			d.requiredFieldIDs = append(d.requiredFieldIDs, f.ID)
 		}
 	}
 }
 
 type tField struct {
-	ID     uint16
-	Offset uintptr
-	Type   *tType
+	requiredBit uint64
+	ID          uint16
+	Offset      uintptr
+	Type        *tType
 
 	Spec    defs.Requiredness
 	Default unsafe.Pointer

@@ -17,7 +17,9 @@
 package reflect
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"reflect"
@@ -26,6 +28,52 @@ import (
 
 	"github.com/cloudwego/frugal/internal/assert"
 )
+
+func TestDecodeRequiredFieldMask(t *testing.T) {
+	for _, count := range []int{0, 1, 64, 65} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			const optionalID = 9000
+			fields := make([]reflect.StructField, count+1)
+			for i := 0; i < count; i++ {
+				fields[i] = reflect.StructField{
+					Name: fmt.Sprintf("Field%d", i),
+					Type: reflect.TypeOf(int64(0)),
+					Tag:  reflect.StructTag(fmt.Sprintf("frugal:\"%d,required,i64\"", 1000+13*i)),
+				}
+			}
+			fields[count] = reflect.StructField{
+				Name: "Optional",
+				Type: reflect.TypeOf(int64(0)),
+				Tag:  reflect.StructTag(fmt.Sprintf("frugal:\"%d,optional,i64\"", optionalID)),
+			}
+			out := reflect.New(reflect.StructOf(fields)).Interface()
+			wire := func(missing int) []byte {
+				buf := []byte{byte(tI64)}
+				buf = binary.BigEndian.AppendUint16(buf, optionalID)
+				buf = binary.BigEndian.AppendUint64(buf, 0)
+				for i := count - 1; i >= 0; i-- {
+					if i == missing {
+						continue
+					}
+					buf = append(buf, byte(tI64))
+					buf = binary.BigEndian.AppendUint16(buf, uint16(1000+13*i))
+					buf = binary.BigEndian.AppendUint64(buf, uint64(i))
+				}
+				return append(buf, byte(tSTOP))
+			}
+			buf := wire(-1)
+			n, err := Decode(buf, out)
+			if err != nil || n != len(buf) {
+				t.Fatalf("valid message failed: consumed %d of %d bytes, err %v", n, len(buf), err)
+			}
+			if count > 0 {
+				if _, err := Decode(wire(count-1), out); err == nil {
+					t.Fatalf("missing required field %d was accepted", count-1)
+				}
+			}
+		})
+	}
+}
 
 func TestDecodeBool(t *testing.T) {
 	type msg struct {
