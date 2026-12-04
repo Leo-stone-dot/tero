@@ -65,6 +65,7 @@ const (
 	OP_defer
 	OP_goto
 	OP_halt
+	OP_sparse_switch
 )
 
 var _OpNames = [256]string{
@@ -107,6 +108,7 @@ var _OpNames = [256]string{
 	OP_defer:             "defer",
 	OP_goto:              "goto",
 	OP_halt:              "halt",
+	OP_sparse_switch:     "sparse_switch",
 
 	OP_struct_bitmap_inline:  "struct_bitmap_inline",
 	OP_struct_require_inline: "struct_require_inline",
@@ -116,6 +118,7 @@ var _OpNames = [256]string{
 var _OpBranches = [256]bool{
 	OP_ctr_is_zero:       true,
 	OP_struct_switch:     true,
+	OP_sparse_switch:     true,
 	OP_struct_is_stop:    true,
 	OP_struct_check_type: true,
 	OP_goto:              true,

@@ -110,10 +110,11 @@ func (self *GraphBuilder) block(p Program, i int, bb *BasicBlock) {
 	}
 
 	/* also include the branch instruction */
-	if bb.End++; p[i].Op != OP_struct_switch {
+	bb.End++
+	if targets := p[i].switchTargets(); targets == nil {
 		bb.Link = append(bb.Link, self.branch(p, p[i].To))
 	} else {
-		for _, v := range p[i].IntSeq() {
+		for _, v := range targets {
 			if v >= 0 {
 				bb.Link = append(bb.Link, self.branch(p, v))
 			}
@@ -227,12 +228,12 @@ func Optimize(p Program) Program {
 	for _, bb := range ctx.buf {
 		if end := bb.End; bb.Src != end {
 			if ins := &bb.P[end-1]; _OpBranches[ins.Op] {
-				if ins.Op != OP_struct_switch {
+				if targets := ins.switchTargets(); targets == nil {
 					ins.To = ctx.refs[ins.To]
 				} else {
-					for i, v := range ins.IntSeq() {
+					for i, v := range targets {
 						if v >= 0 {
-							ins.IntSeq()[i] = ctx.refs[v]
+							targets[i] = ctx.refs[v]
 						}
 					}
 				}

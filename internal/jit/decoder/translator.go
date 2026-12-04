@@ -195,6 +195,7 @@ var translators = [256]func(*hir.Builder, Instr){
 	OP_struct_ignore:     translate_OP_struct_ignore,
 	OP_struct_bitmap:     translate_OP_struct_bitmap,
 	OP_struct_switch:     translate_OP_struct_switch,
+	OP_sparse_switch:     translate_OP_sparse_switch,
 	OP_struct_require:    translate_OP_struct_require,
 	OP_struct_is_stop:    translate_OP_struct_is_stop,
 	OP_struct_mark_tag:   translate_OP_struct_mark_tag,
@@ -741,12 +742,46 @@ func translate_OP_struct_switch(p *hir.Builder, v Instr) {
 		}
 	}
 
-	/* load and dispatch the field */
+	loadSwitchField(p)
+	if v.Id != 0 {
+		p.SUBI(TR, int64(v.Id), TR)
+	}
+	p.BSW(TR, ptab)
+}
+
+func translate_OP_sparse_switch(p *hir.Builder, v Instr) {
+	cases := v.IntSeq()
+	mid := len(cases) / 2
+	const otherwise = "_sparse_default_{n}"
+	loadSwitchField(p)
+	emitSparseSwitch(p, cases[:mid], cases[mid:], otherwise)
+	p.Label(otherwise)
+}
+
+func emitSparseSwitch(p *hir.Builder, ids, targets []int, otherwise string) {
+	if len(ids) <= 3 {
+		for i, id := range ids {
+			p.IQ(int64(id), UR)
+			p.BEQ(TR, UR, p.At(targets[i]))
+		}
+		p.JMP(otherwise)
+		return
+	}
+
+	mid := len(ids) / 2
+	right := fmt.Sprintf("_sparse_right_{n}_%d", ids[mid])
+	p.IQ(int64(ids[mid]), UR)
+	p.BGEU(TR, UR, right)
+	emitSparseSwitch(p, ids[:mid], targets[:mid], otherwise)
+	p.Label(right)
+	emitSparseSwitch(p, ids[mid:], targets[mid:], otherwise)
+}
+
+func loadSwitchField(p *hir.Builder) {
 	p.ADDP(IP, IC, EP)
 	p.ADDI(IC, 2, IC)
 	p.LW(EP, 0, TR)
 	p.SWAPW(TR, TR)
-	p.BSW(TR, ptab)
 }
 
 func translate_OP_struct_require(p *hir.Builder, v Instr) {

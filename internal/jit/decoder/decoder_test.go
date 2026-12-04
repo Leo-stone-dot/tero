@@ -26,6 +26,45 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDecoder_SparseFieldDispatch(t *testing.T) {
+	type sparse struct {
+		A int16 `frugal:"30000,required,i16"`
+		B int16 `frugal:"400,required,i16"`
+		C int16 `frugal:"800,default,i16"`
+		D int16 `frugal:"3,default,i16"`
+		E int16 `frugal:"802,default,i16"`
+	}
+	var wire []byte
+	for _, id := range []int16{30001, 802, 799, 3, 0, 800, 401, 400, 30000} {
+		wire = thrift.Binary.AppendFieldBegin(wire, thrift.I16, id)
+		wire = thrift.Binary.AppendI16(wire, id)
+	}
+	wire = thrift.Binary.AppendFieldStop(wire)
+	var out sparse
+	n, err := DecodeObject(wire, &out)
+	require.NoError(t, err)
+	require.Equal(t, len(wire), n)
+	require.Equal(t, sparse{30000, 400, 800, 3, 802}, out)
+}
+
+func TestDecoder_HighDenseFieldDispatch(t *testing.T) {
+	type highDense struct {
+		A int16 `frugal:"30000,required,i16"`
+		B int16 `frugal:"30002,required,i16"`
+	}
+	var wire []byte
+	for _, id := range []int16{29999, 30002, 30001, 30003, 30000} {
+		wire = thrift.Binary.AppendFieldBegin(wire, thrift.I16, id)
+		wire = thrift.Binary.AppendI16(wire, id)
+	}
+	wire = thrift.Binary.AppendFieldStop(wire)
+	var out highDense
+	n, err := DecodeObject(wire, &out)
+	require.NoError(t, err)
+	require.Equal(t, len(wire), n)
+	require.Equal(t, highDense{30000, 30002}, out)
+}
+
 func TestDecoder_RequiredBitmapWords(t *testing.T) {
 	type oneWord struct {
 		First int16 `frugal:"64,required,i16"`

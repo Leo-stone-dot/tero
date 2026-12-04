@@ -42,13 +42,17 @@ type Instr struct {
 }
 
 func (self Instr) stab() string {
-	t := self.IntSeq()
-	s := make([]string, 0, self.Iv)
+	targets := self.switchTargets()
+	s := make([]string, 0, len(targets))
 
 	/* convert to strings */
-	for i, v := range t {
+	for i, v := range targets {
 		if v >= 0 {
-			s = append(s, fmt.Sprintf("%4ccase %d: L_%d\n", ' ', i, v))
+			id := int(self.Id) + i
+			if self.Op == OP_sparse_switch {
+				id = self.IntSeq()[i]
+			}
+			s = append(s, fmt.Sprintf("%4ccase %d: L_%d\n", ' ', id, v))
 		}
 	}
 
@@ -77,6 +81,18 @@ func (self Instr) IntSeq() (p []int) {
 	(*rt.GoSlice)(unsafe.Pointer(&p)).Len = int(self.Iv)
 	(*rt.GoSlice)(unsafe.Pointer(&p)).Ptr = unsafe.Pointer(self.Sw)
 	return
+}
+
+// A sparse switch stores sorted field IDs followed by their branch targets.
+func (self Instr) switchTargets() []int {
+	switch self.Op {
+	case OP_struct_switch:
+		return self.IntSeq()
+	case OP_sparse_switch:
+		return self.IntSeq()[self.Iv/2:]
+	default:
+		return nil
+	}
 }
 
 func (self Instr) Disassemble() string {
@@ -132,6 +148,8 @@ func (self Instr) Disassemble() string {
 	case OP_struct_require:
 		return fmt.Sprintf("%-18s%s", self.Op, self.rtab())
 	case OP_struct_switch:
+		fallthrough
+	case OP_sparse_switch:
 		return fmt.Sprintf("%-18s%s", self.Op, self.stab())
 	case OP_struct_check_type:
 		return fmt.Sprintf("%-18s%d, L_%d", self.Op, self.Tx, self.To)
@@ -200,10 +218,10 @@ func (self Program) Disassemble() string {
 	/* prescan to get all the labels */
 	for _, ins := range self {
 		if _OpBranches[ins.Op] {
-			if ins.Op != OP_struct_switch {
+			if targets := ins.switchTargets(); targets == nil {
 				tab[ins.To] = true
 			} else {
-				for _, v := range ins.IntSeq() {
+				for _, v := range targets {
 					if v >= 0 {
 						tab[v] = true
 					}
@@ -498,13 +516,24 @@ func (self *Compiler) compileStruct(p *Program, sp int, vt *defs.Type) {
 		p.tab(OP_struct_bitmap, req)
 	}
 
-	/* switch jump buffer */
+	// Keep jump tables for compact schemas. Sparse IDs are cheaper to
+	// represent with sorted cases and a binary search, as in Go switches.
 	i := p.pc()
-	s := make([]int, fid+1)
-
-	/* set the default branch */
-	for v := range s {
-		s[v] = -1
+	base := int(fvs[0].ID)
+	if base <= 64 {
+		base = 0 // Small leading gaps cost less than an extra hot-path subtraction.
+	}
+	span := fid - base + 1
+	switchOp := OP_struct_switch
+	var cases []int
+	if span > 64 && span > 4*len(fvs) {
+		switchOp = OP_sparse_switch
+		cases = make([]int, 2*len(fvs))
+	} else {
+		cases = make([]int, span)
+		for i := range cases {
+			cases[i] = -1
+		}
 	}
 
 	/* dispatch the next field */
@@ -513,14 +542,18 @@ func (self *Compiler) compileStruct(p *Program, sp int, vt *defs.Type) {
 	j := p.pc()
 	p.add(OP_struct_is_stop)
 	p.i64(OP_size, 2)
-	p.tab(OP_struct_switch, s)
+	p.ins(mkins(switchOp, 0, uint16(base), 0, 0, cases, nil, nil))
 	k := p.pc()
 	p.add(OP_struct_skip)
 	p.jmp(OP_goto, i)
 
 	/* assemble every field */
-	for _, fv := range fvs {
-		s[fv.ID] = p.pc()
+	for fieldIndex, fv := range fvs {
+		if switchOp == OP_sparse_switch {
+			cases[fieldIndex], cases[len(fvs)+fieldIndex] = int(fv.ID), p.pc()
+		} else {
+			cases[int(fv.ID)-base] = p.pc()
+		}
 		p.jcc(OP_struct_check_type, fv.Type.Tag(), k)
 
 		/* mark the field as seen, if needed */
