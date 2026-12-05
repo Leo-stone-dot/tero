@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 CloudWeGo Authors
+ * Copyright 2026 CloudWeGo Authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,12 +15,6 @@
  */
 
 package debug
-
-import (
-	"github.com/cloudwego/frugal/internal/jit/decoder"
-	"github.com/cloudwego/frugal/internal/jit/encoder"
-	"github.com/cloudwego/frugal/internal/jit/loader"
-)
 
 // A Stats records statistics about the JIT compiler.
 type Stats struct {
@@ -44,18 +38,5 @@ type CacheStats struct {
 
 // GetStats returns statistics of the JIT compiler.
 func GetStats() Stats {
-	return Stats{
-		Memory: MemStats{
-			Count: int(loader.FnCount),
-			Alloc: int(loader.LoadSize),
-		},
-		Encoder: CacheStats{
-			Miss: int(encoder.MissCount),
-			Size: int(encoder.TypeCount),
-		},
-		Decoder: CacheStats{
-			Miss: int(decoder.MissCount),
-			Size: int(decoder.TypeCount),
-		},
-	}
+	return getStats()
 }

@@ -62,7 +62,7 @@ var t2s = [256]string{
 	tMAP:    "MAP",
 	tSET:    "SET",
 	tLIST:   "LIST",
-	// no tENUM, it's NOT a wiretype
+	tENUM:   "ENUM",
 }
 
 func ttype2str(t ttype) string {
@@ -84,6 +84,8 @@ var simpleTypes = [256]bool{
 	tSTRING: true,
 }
 
+type appendFuncType func(t *tType, b []byte, p unsafe.Pointer) ([]byte, error)
+
 type tType struct {
 	T ttype
 	K *tType
@@ -97,22 +99,25 @@ type tType struct {
 	Size  int
 	Align int
 
-	// for Malloc
-	MallocAbiType uintptr // 0 if a type contains no pointer
+	// for Malloc (zero go:linkname)
+	HasPointers bool         // true if type may contain pointers requiring GC scanning
+	SliceRT     reflect.Type // cached reflect.SliceOf(RT) for typed slice allocation
 
 	// tmp var for reflect.Type, use `rvWithPtr` to copy-on-write
 	// only used for newMapIter
 	RV reflect.Value
 
 	IsPointer  bool // true if t.Tag == defs.T_pointer
+	IsBinary   bool // true if binary or *binary
 	SimpleType bool // true if simpleTypes[t.T]
-	FixedSize  int  // typeToSize[t.T]
+	FixedSize  int  // typeToSize[t.WT]
 
 	// for tSTRUCT
 	Sd *structDesc
 
 	// for tLIST, tSET, tMAP, tSTRUCT
 	EncodedSizeFunc func(p unsafe.Pointer) (int, error)
+	AppendFunc      appendFuncType
 
 	// tMAP only
 	MapTmpVarsPool *sync.Pool // for decoder tmp vars
@@ -140,14 +145,17 @@ func (t *tType) Equal(p0, p1 unsafe.Pointer) bool {
 }
 
 type ttypesK struct {
-	T defs.Tag
+	T string
 	S reflect.Type
 }
 
 var ttypes = map[ttypesK]*tType{} // cache for less in-use objects
 
 func newTType(x *defs.Type) *tType {
-	k := ttypesK{T: x.T, S: x.S}
+	// Cache key must distinguish between types that have identical Go reflect.Type but different Thrift semantics.
+	// For example, map<i32, set<i32>> and map<i32, list<i32>> both map to map[int32][]int32 in Go,
+	// but represent different wire formats (SET vs LIST). Using x.String() ensures unique cache entries.
+	k := ttypesK{T: x.String(), S: x.S}
 	if t := ttypes[k]; t != nil {
 		return t
 	}
@@ -160,7 +168,7 @@ func newTType(x *defs.Type) *tType {
 	t.T = ttype(x.Tag())
 	t.WT = t.T
 	t.Tag = x.T
-	if t.Tag == defs.T_enum {
+	if x.IsEnum() {
 		t.T = tENUM
 	}
 	t.RT = x.S
@@ -168,8 +176,9 @@ func newTType(x *defs.Type) *tType {
 	t.Align = x.S.Align()
 
 	switch t.RT.Kind() {
-	case reflect.Array, reflect.Map, reflect.Ptr, reflect.Slice, reflect.String, reflect.Struct:
-		t.MallocAbiType = rtTypePtr(t.RT) // pass to mallocgc
+	case reflect.Array, reflect.Map, reflect.Pointer, reflect.Slice, reflect.String, reflect.Struct:
+		t.HasPointers = true
+		t.SliceRT = reflect.SliceOf(t.RT)
 	}
 
 	if t.T == tMAP {
@@ -178,8 +187,9 @@ func newTType(x *defs.Type) *tType {
 		t.MapTmpVarsPool = initOrGetMapTmpVarsPool(t)
 	}
 	t.IsPointer = t.Tag == defs.T_pointer
+	t.IsBinary = x.T == defs.T_binary || t.IsPointer && x.V.T == defs.T_binary
 	t.SimpleType = simpleTypes[t.T]
-	t.FixedSize = int(typeToSize[t.T])
+	t.FixedSize = int(typeToSize[t.WT])
 	switch t.T {
 	case tMAP:
 		t.EncodedSizeFunc = t.encodedMapSize
@@ -193,6 +203,16 @@ func newTType(x *defs.Type) *tType {
 	}
 	if x.V != nil {
 		t.V = newTType(x.V)
+	}
+	switch t.T {
+	case tLIST, tSET:
+		updateListAppendFunc(t)
+	case tMAP:
+		updateMapAppendFunc(t)
+	case tSTRUCT:
+		t.AppendFunc = appendStruct
+	default:
+		t.AppendFunc = appendAny
 	}
 	if t.IsPointer && t.V.IsPointer {
 		// XXX: make it simple... not support it, it's not common
@@ -218,9 +238,7 @@ func encodedStringSize(p unsafe.Pointer) int {
 
 func (t *tType) EncodedSize(base unsafe.Pointer) (int, error) {
 	sd := t.Sd
-	if t.T != 0 { // not from reflect.EncodedSize
-		// for field of a struct, value of a map, or elem of a list,
-		// it's a pointer to struct pointer, then we have to convert it to struct pointer
+	if t.IsPointer {
 		base = *(*unsafe.Pointer)(base)
 	}
 	if base == nil {
@@ -337,7 +355,7 @@ func (t *tType) encodedListSize(p unsafe.Pointer) (int, error) {
 	if h.Len == 0 {
 		return ret, nil
 	}
-	vp := h.UnsafePointer()
+	vp := h.Data
 	for i := 0; i < h.Len; i++ {
 		if i != 0 {
 			vp = unsafe.Add(vp, vt.Size) //  move to next element

@@ -17,17 +17,17 @@
 package reflect
 
 import (
+	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/cloudwego/frugal/internal/assert"
 )
 
 // NewMsg().BLength()
 const encodedMsgSize = 15
 
 // NewTestTypes().BLength()
-const encodedTestTypesSize = 176
+const encodedTestTypesSize = 185
 
 // NewTestTypesOptional().BLength()
 const encodedTestTypesOptionalSize = 1
@@ -37,9 +37,9 @@ const encodedTestTypesWithDefault = 25
 
 func TestEncode(t *testing.T) {
 	// default NewXXXX cases
-	require.Equal(t, encodedTestTypesSize, EncodedSize(NewTestTypes()))
-	require.Equal(t, encodedTestTypesWithDefault, EncodedSize(NewTestTypesWithDefault()))
-	require.Equal(t, encodedTestTypesOptionalSize, EncodedSize(NewTestTypesOptional()))
+	assert.Equal(t, encodedTestTypesSize, EncodedSize(NewTestTypes()))
+	assert.Equal(t, encodedTestTypesWithDefault, EncodedSize(NewTestTypesWithDefault()))
+	assert.Equal(t, encodedTestTypesOptionalSize, EncodedSize(NewTestTypesOptional()))
 
 	type testcase struct {
 		name   string
@@ -112,10 +112,9 @@ func TestEncode(t *testing.T) {
 			p := NewTestTypesOptional()
 			tc.update(p)
 			assert.Equal(t, tc.expect, EncodedSize(p))
-			n, err := Encode(b, p)
-			if assert.NoError(t, err) {
-				assert.Equal(t, tc.expect, n)
-			}
+			x, err := Append(b[:0], p)
+			assert.Nil(t, err)
+			assert.Equal(t, tc.expect, len(x))
 		})
 	}
 }
@@ -123,14 +122,13 @@ func TestEncode(t *testing.T) {
 func TestEncodeStructOther(t *testing.T) {
 	assert.Equal(t, encodedMsgSize, EncodedSize(Msg{})) // indirect type
 	assert.Equal(t, 1, EncodedSize((*Msg)(nil)))        // nil
-	b := make([]byte, encodedMsgSize)
-	n, err := Encode(b, Msg{})
-	assert.NoError(t, err)
-	assert.Equal(t, encodedMsgSize, n)
+	b, err := Append(nil, Msg{})
+	assert.Nil(t, err)
+	assert.Equal(t, encodedMsgSize, len(b))
 }
 
 func TestEncodeUnknownFields(t *testing.T) {
-	type Msg1 struct { // without S0, I1
+	type Msg1 struct {
 		I0 int32  `thrift:"i0,2" frugal:"2,default,i32"`
 		S1 string `thrift:"s1,4" frugal:"4,default,string"`
 
@@ -140,9 +138,61 @@ func TestEncodeUnknownFields(t *testing.T) {
 	m := &Msg1{I0: 123, S1: "Hello"}
 	m._unknownFields = []byte("helloworld")
 
-	b := make([]byte, EncodedSize(m))
-	i, err := Encode(b, m)
-	require.NoError(t, err)
+	n := EncodedSize(m)
+	b, err := Append(nil, m)
+	assert.Nil(t, err)
+	assert.Equal(t, n, len(b))
+	assert.True(t, strings.Contains(string(b), string(append([]byte("helloworld")[:], byte(tSTOP)))))
+}
+
+func TestEncodeOnlyUnknownFields(t *testing.T) {
+	type Msg struct {
+		_unknownFields []byte
+	}
+	m := &Msg{_unknownFields: []byte("helloworld")}
+
+	n := EncodedSize(m)
+	b, err := Append(nil, m)
+	assert.Nil(t, err)
+	assert.Equal(t, n, len(b))
+	assert.BytesEqual(t, append([]byte("helloworld"), byte(tSTOP)), b)
+}
+
+func TestEncodeOnlyUnknownFieldsNamedType(t *testing.T) {
+	type UnknownFieldsType []byte
+	type Msg struct {
+		_unknownFields UnknownFieldsType
+	}
+	m := &Msg{_unknownFields: UnknownFieldsType("helloworld")}
+
+	n := EncodedSize(m)
+	b, err := Append(nil, m)
+	assert.Nil(t, err)
+	assert.Equal(t, n, len(b))
+	assert.BytesEqual(t, append([]byte("helloworld"), byte(tSTOP)), b)
+}
+
+func TestNestedListMapStruct(t *testing.T) {
+	type Msg1 struct {
+		A string `frugal:"1,default,string"`
+		B string `frugal:"2,default,string"`
+	}
+	type Msg2 struct {
+		Msgs []map[string]*Msg1 `thrift:"item_list,2" frugal:"2,default,list<map<string:Msg1>>" json:"item_list"`
+	}
+	p := &Msg2{}
+	p.Msgs = make([]map[string]*Msg1, 0, 1)
+	p.Msgs = append(p.Msgs, map[string]*Msg1{})
+	p.Msgs[0]["32"] = &Msg1{A: "Hello", B: "World"}
+
+	b := make([]byte, EncodedSize(p))
+	x, err := Append(b[:0], p)
+	assert.Nil(t, err)
+	assert.Equal(t, len(x), len(b))
+
+	p2 := &Msg2{}
+	i, err := Decode(x, p2)
+	assert.Nil(t, err)
 	assert.Equal(t, i, len(b))
-	assert.Contains(t, string(b), string(append([]byte("helloworld")[:], byte(tSTOP))))
+	assert.DeepEqual(t, p, p2)
 }

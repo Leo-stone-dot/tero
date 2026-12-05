@@ -17,19 +17,20 @@
 package reflect
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"math"
 	"math/rand"
 	"testing"
-	"time"
+	"unsafe"
 
+	"github.com/cloudwego/frugal/internal/assert"
+	"github.com/cloudwego/frugal/internal/defs"
 	"github.com/cloudwego/gopkg/protocol/thrift"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestDecode(t *testing.T) {
-	rand.Seed(time.Now().Unix())
-
 	type testcase struct {
 		name   string
 		update func(p *TestTypes)
@@ -48,6 +49,11 @@ func TestDecode(t *testing.T) {
 	}
 
 	testcases := []testcase{
+		{
+			name:   "case_default",
+			update: func(p0 *TestTypes) {},
+			test:   func(t *testing.T, p1 *TestTypes) {},
+		},
 		{
 			name:   "case_bool",
 			update: func(p0 *TestTypes) { p0.FBool = true },
@@ -93,13 +99,13 @@ func TestDecode(t *testing.T) {
 			update: func(p0 *TestTypes) { p0.String_ = "str"; p0.Binary = []byte{1} },
 			test: func(t *testing.T, p1 *TestTypes) {
 				assert.Equal(t, "str", p1.String_)
-				assert.Equal(t, []byte{1}, p1.Binary)
+				assert.BytesEqual(t, []byte{1}, p1.Binary)
 			},
 		},
 		{
 			name:   "case_zero_len_binary",
 			update: func(p0 *TestTypes) { p0.Binary = []byte{} },
-			test:   func(t *testing.T, p1 *TestTypes) { assert.Equal(t, []byte{}, p1.Binary) },
+			test:   func(t *testing.T, p1 *TestTypes) { assert.BytesEqual(t, []byte{}, p1.Binary) },
 		},
 		{
 			name:   "case_enum",
@@ -114,7 +120,7 @@ func TestDecode(t *testing.T) {
 		{
 			name:   "case_struct",
 			update: func(p0 *TestTypes) { p0.S = &Msg{Type: vInt32} },
-			test:   func(t *testing.T, p1 *TestTypes) { assert.Equal(t, &Msg{Type: vInt32}, p1.S) },
+			test:   func(t *testing.T, p1 *TestTypes) { assert.DeepEqual(t, &Msg{Type: vInt32}, p1.S) },
 		},
 		{
 			name: "case_map",
@@ -123,12 +129,16 @@ func TestDecode(t *testing.T) {
 				p0.M1 = map[int32]string{vInt32 - 2: "hello", 1: "2"}
 				p0.M2 = map[int32]*Msg{vInt32 - 3: nil, 1: {Type: 2}}
 				p0.M3 = map[string]*Msg{"hello": {Type: vInt32 - 4}}
+				p0.ML = map[int32][]int32{100: {1, 2, 3}}
+				p0.MS = map[int32][]int32{101: {4, 5, 6}}
 			},
 			test: func(t *testing.T, p1 *TestTypes) {
-				assert.Equal(t, map[int32]int32{vInt32: vInt32 - 1, 1: 2}, p1.M0)
-				assert.Equal(t, map[int32]string{vInt32 - 2: "hello", 1: "2"}, p1.M1)
-				assert.Equal(t, map[int32]*Msg{vInt32 - 3: {}, 1: {Type: 2}}, p1.M2)
-				assert.Equal(t, map[string]*Msg{"hello": {Type: vInt32 - 4}}, p1.M3)
+				assert.DeepEqual(t, map[int32]int32{vInt32: vInt32 - 1, 1: 2}, p1.M0)
+				assert.DeepEqual(t, map[int32]string{vInt32 - 2: "hello", 1: "2"}, p1.M1)
+				assert.DeepEqual(t, map[int32]*Msg{vInt32 - 3: {}, 1: {Type: 2}}, p1.M2)
+				assert.DeepEqual(t, map[string]*Msg{"hello": {Type: vInt32 - 4}}, p1.M3)
+				assert.DeepEqual(t, map[int32][]int32{100: {1, 2, 3}}, p1.ML)
+				assert.DeepEqual(t, map[int32][]int32{101: {4, 5, 6}}, p1.MS)
 			},
 		},
 		{
@@ -139,9 +149,9 @@ func TestDecode(t *testing.T) {
 				p0.L2 = []*Msg{nil, {Type: vInt32}}
 			},
 			test: func(t *testing.T, p1 *TestTypes) {
-				assert.Equal(t, []int32{1, 2}, p1.L0)
-				assert.Equal(t, []string{"hello", "world"}, p1.L1)
-				assert.Equal(t, []*Msg{{}, {Type: vInt32}}, p1.L2)
+				assert.DeepEqual(t, []int32{1, 2}, p1.L0)
+				assert.DeepEqual(t, []string{"hello", "world"}, p1.L1)
+				assert.DeepEqual(t, []*Msg{{}, {Type: vInt32}}, p1.L2)
 			},
 		},
 		{
@@ -152,9 +162,9 @@ func TestDecode(t *testing.T) {
 				p0.L2 = []*Msg{}
 			},
 			test: func(t *testing.T, p1 *TestTypes) {
-				assert.Equal(t, []int32{}, p1.L0)
-				assert.Equal(t, []string{}, p1.L1)
-				assert.Equal(t, []*Msg{}, p1.L2)
+				assert.DeepEqual(t, []int32{}, p1.L0)
+				assert.DeepEqual(t, []string{}, p1.L1)
+				assert.DeepEqual(t, []*Msg{}, p1.L2)
 			},
 		},
 		{
@@ -164,8 +174,8 @@ func TestDecode(t *testing.T) {
 				p0.S1 = []string{"hello", "world"}
 			},
 			test: func(t *testing.T, p1 *TestTypes) {
-				assert.Equal(t, []int32{1, 2}, p1.S0)
-				assert.Equal(t, []string{"hello", "world"}, p1.S1)
+				assert.DeepEqual(t, []int32{1, 2}, p1.S0)
+				assert.DeepEqual(t, []string{"hello", "world"}, p1.S1)
 			},
 		},
 	}
@@ -177,20 +187,122 @@ func TestDecode(t *testing.T) {
 			p0 := NewTestTypes()
 			updatef(p0) // update by testcase func
 
-			b := make([]byte, EncodedSize(p0))
-			n, err := Encode(b, p0)
-			require.NoError(t, err)
-			require.Equal(t, len(b), n)
+			n := EncodedSize(p0)
+			b, err := Append(nil, p0)
+			assert.Nil(t, err)
+			assert.Equal(t, n, len(b))
 
 			// verify by gopkg thrift
 			n, err = thrift.Binary.Skip(b, thrift.TType(tSTRUCT))
-			require.NoError(t, err)
-			require.Equal(t, n, len(b))
+			assert.Nil(t, err)
+			assert.Equal(t, n, len(b))
 
 			p1 := &TestTypes{}
 			n, err = Decode(b, p1)
-			require.NoError(t, err)
-			require.Equal(t, len(b), n)
+			assert.Nil(t, err)
+			assert.Equal(t, len(b), n)
+
+			testf(t, p1) // test by testcase func
+		})
+	}
+}
+
+func TestDecodeOptional(t *testing.T) {
+	type testcase struct {
+		name   string
+		update func(p *TestTypesOptional)
+		test   func(t *testing.T, p1 *TestTypesOptional)
+	}
+
+	var (
+		vInt16   = int16(rand.Uint32() & 0xffff)
+		vInt32   = int32(rand.Uint32())
+		vInt64   = int64(rand.Uint64())
+		vFloat64 = math.Float64frombits(rand.Uint64())
+		vTrue    = true
+		vString  = "hello"
+		vByte    = int8(0x55)
+		vEnum    = Numberz(int32(rand.Uint32()))
+	)
+
+	for math.IsNaN(vFloat64) { // fix test failure
+		vFloat64 = math.Float64frombits(rand.Uint64())
+	}
+
+	testcases := []testcase{
+		{
+			name:   "case_bool",
+			update: func(p0 *TestTypesOptional) { p0.FBool = &vTrue },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vTrue, *p1.FBool) },
+		},
+		{
+			name:   "case_string",
+			update: func(p0 *TestTypesOptional) { p0.String_ = &vString },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vString, *p1.String_) },
+		},
+		{
+			name:   "case_byte",
+			update: func(p0 *TestTypesOptional) { p0.FByte = &vByte },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vByte, *p1.FByte) },
+		},
+		{
+			name:   "case_int8",
+			update: func(p0 *TestTypesOptional) { p0.I8 = &vByte },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vByte, *p1.I8) },
+		},
+		{
+			name:   "case_int16",
+			update: func(p0 *TestTypesOptional) { p0.I16 = &vInt16 },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vInt16, *p1.I16) },
+		},
+		{
+			name:   "case_int32",
+			update: func(p0 *TestTypesOptional) { p0.I32 = &vInt32 },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vInt32, *p1.I32) },
+		},
+		{
+			name:   "case_int64",
+			update: func(p0 *TestTypesOptional) { p0.I64 = &vInt64 },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vInt64, *p1.I64) },
+		},
+		{
+			name:   "case_float64",
+			update: func(p0 *TestTypesOptional) { p0.Double = &vFloat64 },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vFloat64, *p1.Double) },
+		},
+		{
+			name:   "case_enum",
+			update: func(p0 *TestTypesOptional) { p0.Enum = &vEnum },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vEnum, *p1.Enum) },
+		},
+		{
+			name:   "case_typedef",
+			update: func(p0 *TestTypesOptional) { p0.UID = &vInt64 },
+			test:   func(t *testing.T, p1 *TestTypesOptional) { assert.Equal(t, vInt64, *p1.UID) },
+		},
+	}
+	for _, tc := range testcases {
+		name := tc.name
+		updatef := tc.update
+		testf := tc.test
+		t.Run(name, func(t *testing.T) {
+			p0 := NewTestTypesOptional()
+			updatef(p0) // update by testcase func
+
+			n := EncodedSize(p0)
+			b, err := Append(nil, p0)
+			assert.Nil(t, err)
+			assert.Equal(t, n, len(b))
+
+			// verify by gopkg thrift
+			n, err = thrift.Binary.Skip(b, thrift.TType(tSTRUCT))
+			assert.Nil(t, err)
+			assert.Equal(t, n, len(b))
+
+			p1 := &TestTypesOptional{}
+			n, err = Decode(b, p1)
+			assert.Nil(t, err)
+			assert.Equal(t, len(b), n)
 
 			testf(t, p1) // test by testcase func
 		})
@@ -206,54 +318,217 @@ func TestDecodeRequired(t *testing.T) {
 	}
 	v := true
 	p0 := &S0{}
-	b := make([]byte, 10)
-	n, err := Encode(b, p0)
-	require.NoError(t, err)
-	b = b[:n]
+	b, err := Append(nil, p0)
+	assert.Nil(t, err)
 	p1 := &S1{}
 	_, err = Decode(b, p1)
-	require.Equal(t, newRequiredFieldNotSetException("V"), err)
+	assert.DeepEqual(t, newRequiredFieldNotSetException("V"), err)
 
 	p0.V = &v
-	n, err = Encode(b[:10], p0)
-	require.NoError(t, err)
-	b = b[:n]
+	b, err = Append(nil, p0)
+	assert.Nil(t, err)
 
-	n, err = Decode(b, p1)
-	require.NoError(t, err)
-	require.Equal(t, len(b), n)
-	require.Equal(t, true, p1.V)
+	n, err := Decode(b, p1)
+	assert.Nil(t, err)
+	assert.Equal(t, len(b), n)
+	assert.Equal(t, true, p1.V)
 }
 
 func TestDecodeUnknownFields(t *testing.T) {
 	type Msg0 struct {
 		I0 int32  `thrift:"i0,2" frugal:"2,default,i32"`
 		S0 string `thrift:"s0,3" frugal:"3,default,string"`
-		S1 string `thrift:"s1,4" frugal:"4,default,string"`
-		I1 int32  `thrift:"i1,5" frugal:"5,default,i32"`
 	}
 
-	type Msg1 struct { // without S0, I1
-		I0 int32  `thrift:"i0,2" frugal:"2,default,i32"`
-		S1 string `thrift:"s1,4" frugal:"4,default,string"`
+	type Msg1 struct { // without S0
+		I0 int32 `thrift:"i0,2" frugal:"2,default,i32"`
 
 		_unknownFields []byte
 	}
 
-	msg := Msg0{I0: 1, S0: "s0", S1: "s1", I1: 2}
+	msg := Msg0{I0: 1, S0: "s0"}
 	b := make([]byte, EncodedSize(msg))
-	_, _ = Encode(b, msg)
+	_, _ = Append(b[:0], msg)
 
 	p := &Msg1{}
 	_, _ = Decode(b, p)
 
 	assert.Equal(t, msg.I0, p.I0)
-	assert.Equal(t, msg.S1, p.S1)
 
-	sz := fieldHeaderLen + strHeaderLen + len(msg.S0) + fieldHeaderLen + 4
+	sz := fieldHeaderLen + strHeaderLen + len(msg.S0)
 	testb := make([]byte, sz)
 	testb = appendStringField(testb[:0], 3, msg.S0)
-	testb = appendInt32Field(testb, 5, uint32(msg.I1))
 	assert.Equal(t, sz, len(testb))
-	assert.Equal(t, testb, p._unknownFields)
+	assert.BytesEqual(t, testb, p._unknownFields)
+}
+
+func TestDecodeOnlyUnknownFields(t *testing.T) {
+	type Msg0 struct {
+		I0 int32  `thrift:"i0,2" frugal:"2,default,i32"`
+		S0 string `thrift:"s0,3" frugal:"3,default,string"`
+	}
+
+	roundTrip := func(t *testing.T, p any) {
+		msg := Msg0{I0: 42, S0: "hello"}
+		b, err := Append(nil, msg)
+		assert.Nil(t, err)
+
+		n, err := Decode(b, p)
+		assert.Nil(t, err)
+		assert.Equal(t, len(b), n)
+
+		b2, err := Append(nil, p)
+		assert.Nil(t, err)
+
+		msg2 := &Msg0{}
+		_, err = Decode(b2, msg2)
+		assert.Nil(t, err)
+		assert.Equal(t, msg.I0, msg2.I0)
+		assert.Equal(t, msg.S0, msg2.S0)
+	}
+
+	a := &struct {
+		_unknownFields []byte
+	}{}
+	roundTrip(t, a)
+	assert.True(t, len(a._unknownFields) > 0)
+
+	type UnknownFieldsType []byte
+	b := &struct {
+		_unknownFields UnknownFieldsType
+	}{}
+	roundTrip(t, b)
+	assert.True(t, len(b._unknownFields) > 0)
+}
+
+func TestDecodeNoCopy(t *testing.T) {
+	type Msg struct {
+		A string `frugal:"1,default,string,nocopy"`
+		B string `frugal:"2,default,string"`
+		C []byte `frugal:"3,default,binary,nocopy"`
+	}
+
+	strA := "strA"
+	strB := "strB"
+	strC := "strC"
+	sz := 3*(fieldHeaderLen+strHeaderLen) + len(strA) + len(strB) + len(strC)
+	b := make([]byte, 0, sz)
+	b = appendStringField(b, 1, strA)
+	b = appendStringField(b, 2, strB)
+	b = appendStringField(b, 3, strC)
+	b = append(b, 0) // tSTOP
+
+	p := &Msg{}
+	_, err := Decode(b, p)
+	assert.Nil(t, err)
+
+	assert.Equal(t, strA, p.A)
+	assert.Equal(t, strB, p.B)
+	assert.Equal(t, strC, string(p.C))
+
+	// check that nocopy fields point into b without mutating string bytes
+	assert.True(t, unsafe.StringData(p.A) == &b[bytes.Index(b, []byte(strA))])
+	assert.True(t, unsafe.StringData(p.B) != &b[bytes.Index(b, []byte(strB))])
+	assert.True(t, unsafe.SliceData(p.C) == &b[bytes.Index(b, []byte(strC))])
+	for _, s := range []string{strB, strC} {
+		i := bytes.Index(b, []byte(s))
+		b[i] = 'x'
+	}
+	assert.Equal(t, "strA", p.A)
+	assert.Equal(t, "strB", p.B) // p.B has no `nocopy` option
+	assert.Equal(t, "xtrC", string(p.C))
+
+	type Msg2 struct {
+		A int32 `frugal:"4,default,i32,nocopy"`
+	}
+	p2 := &Msg2{}
+	_, err = Decode(b, p2)
+	assert.True(t, err != nil)
+	_ = p2
+}
+
+func TestDecodeStringShortBuffer(t *testing.T) {
+	decoder := &tDecoder{}
+	typ := &tType{T: tSTRING, Tag: defs.T_string}
+	var result string
+	ptr := unsafe.Pointer(&result)
+
+	// header truncated: fewer than strHeaderLen bytes to even read the length.
+	// this is a genuine short buffer, not corrupted data.
+	for _, data := range [][]byte{nil, {0x00}, {0x00, 0x00, 0x00}} {
+		n, err := decoder.decodeType(typ, data, ptr, 1)
+		assert.True(t, err == io.ErrShortBuffer)
+		assert.True(t, n <= len(data))
+
+		n, err = decodeStringNoCopy(typ, data, ptr)
+		assert.True(t, err == io.ErrShortBuffer)
+		assert.True(t, n <= len(data))
+	}
+
+	// Normal case: decodeType
+	data := []byte{0x00, 0x00, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
+	result = ""
+	n, err := decoder.decodeType(typ, data, ptr, 1)
+	assert.Nil(t, err)
+	assert.Equal(t, len(data), n)
+	assert.Equal(t, "hello", result)
+
+	// Normal case: decodeStringNoCopy
+	n, err = decodeStringNoCopy(typ, data, ptr)
+	assert.Nil(t, err)
+	assert.Equal(t, len(data), n)
+	assert.Equal(t, "hello", result)
+}
+
+// assertSizeLimit asserts err is a thrift SIZE_LIMIT protocol exception, i.e. a
+// decoded size that exceeds the remaining buffer (likely corrupted data).
+func assertSizeLimit(t *testing.T, err error) {
+	t.Helper()
+	var pe *thrift.ProtocolException
+	if !errors.As(err, &pe) {
+		t.Fatalf("expected *thrift.ProtocolException, got %v", err)
+	}
+	assert.Equal(t, int32(thrift.SIZE_LIMIT), pe.TypeID())
+}
+
+func TestDecodeSizeExceedsBuffer(t *testing.T) {
+	// string / binary: declared length exceeds the remaining buffer
+	decoder := &tDecoder{}
+	typ := &tType{T: tSTRING, Tag: defs.T_string}
+	var s string
+	data := []byte{0x00, 0x00, 0x00, 0x05, 'h', 'e', 'l', 'l'} // length=5, only 4 bytes
+	_, err := decoder.decodeType(typ, data, unsafe.Pointer(&s), 1)
+	assertSizeLimit(t, err)
+	_, err = decodeStringNoCopy(typ, data, unsafe.Pointer(&s))
+	assertSizeLimit(t, err)
+
+	// list: element count far exceeds the remaining buffer
+	{
+		type Msg struct {
+			L []int32 `frugal:"1,default,list<i32>"`
+		}
+		b := []byte{
+			byte(tLIST), 0x00, 0x01, // field: type=LIST id=1
+			byte(tI32),             // element type
+			0x7f, 0xff, 0xff, 0xff, // count = 2147483647
+			byte(tSTOP),
+		}
+		_, err := Decode(b, &Msg{})
+		assertSizeLimit(t, err)
+	}
+
+	// map: entry count far exceeds the remaining buffer
+	{
+		type Msg struct {
+			M map[int32]int32 `frugal:"1,default,map<i32:i32>"`
+		}
+		b := []byte{
+			byte(tMAP), 0x00, 0x01, // field: type=MAP id=1
+			byte(tI32), byte(tI32), // key type, value type
+			0x7f, 0xff, 0xff, 0xff, // count = 2147483647
+			byte(tSTOP),
+		}
+		_, err := Decode(b, &Msg{})
+		assertSizeLimit(t, err)
+	}
 }

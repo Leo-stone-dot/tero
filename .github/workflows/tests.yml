@@ -3,11 +3,11 @@ name: Tests
 on: [ push, pull_request ]
 
 jobs:
-  compatibility-test-amd64:
+  unittest:
     strategy:
       matrix:
-        go: [ "1.17", "1.18", "1.19", "1.20", "1.21", "1.22" ]
-        os: [ X64 ]
+        go: [ "1.20", oldstable, stable ]
+        os: [ ubuntu-latest, macos-latest ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -15,30 +15,19 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
-          cache: false # don't use cache for self-hosted runners
-      - name: Test ./...
-        run: go test -race ./...
-      - name: Test ./tests
-        run: cd tests && go test -race
-      - name: Test Benchmark
-        run: go test -bench=. -benchmem -run=none ./... -benchtime=100ms
-
-  compatibility-test-arm64:
-    strategy:
-      matrix:
-        go: [ "1.17", "1.18", "1.19", "1.20", "1.21", "1.22" ]
-        os: [ ARM64 ]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ matrix.go }}
-          cache: false # don't use cache for self-hosted runners
-      - name: Test ./... # only tests reflect pkg, JIT pkgs is not supported
-        run: go test -race ./internal/reflect
-      - name: Test ./tests
-        run: cd tests && go test -race
-      - name: Test Benchmark
-        run: go test -bench=. -benchmem -run=none ./internal/reflect -benchtime=100ms
+      - name: Test packages (JIT + checkptr=2)
+        run: go test -gcflags=all=-d=checkptr=2 -timeout 2m ./...
+      - name: Test packages (-race + checkptr=2)
+        # -race enables checkptr=1 unless it is set explicitly
+        run: go test -race -gcflags=all=-d=checkptr=2 -timeout 2m ./...
+      - name: Test ./tests (JIT + checkptr=2)
+        run: cd tests && go test -gcflags=all=-d=checkptr=2 -timeout 2m ./...
+      - name: Race check ./tests
+        run: cd tests && go test -race -gcflags=all=-d=checkptr=2 -timeout 2m ./...
+      - name: Cross-compile targets
+        if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=386 go build ./...

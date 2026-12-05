@@ -58,7 +58,7 @@ func testhack() error {
 		m[8] = "world"
 		m[9] = "!"
 		m[10] = "?"
-		if maplen(rvUnsafePointer(reflect.ValueOf(m))) != 3 {
+		if maplen(reflect.ValueOf(m).UnsafePointer()) != 3 {
 			return errors.New("compatibility issue found: maplen")
 		}
 	}
@@ -67,7 +67,7 @@ func testhack() error {
 		m := map[int]string{7: "hello"}
 		rv := reflect.NewAt(reflect.TypeOf(m), unsafe.Pointer(&m)).Elem()
 		rv1 := rvWithPtr(rv, unsafe.Pointer(&m))
-		if p0, p1 := rvUnsafePointer(rv), rvUnsafePointer(rv1); p0 != p1 {
+		if p0, p1 := rv.UnsafePointer(), rv1.UnsafePointer(); p0 != p1 {
 			return fmt.Errorf("compatibility issue found: rvWithPtr %p -> %p m=%p", p0, p1, &m)
 		}
 		m1, ok := rv1.Interface().(map[int]string)
@@ -139,8 +139,10 @@ type hitter struct {
 	v unsafe.Pointer
 }
 
-// see hack_go1.17.go, hack_go1.18.go
-// type hackMapIter struct { ... }
+type hackMapIter struct {
+	m      reflect.Value
+	hitter hitter
+}
 
 // mapIter wraps reflect.MapIter for faster unsafe Next()
 type mapIter struct {
@@ -148,24 +150,15 @@ type mapIter struct {
 }
 
 // newMapIter creates reflect.MapIter for reflect.Value.
-// for go1.17, go1.18, rv.MapRange() will cause one more allocation
-// for >=go1.19, can use rv.MapRange() directly.
-// see: https://github.com/golang/go/commit/c5edd5f616b4ee4bbaefdb1579c6078e7ed7e84e
-// TODO: remove this func, and use mapIter{rv.MapRange()} when >=go1.19
 func newMapIter(rv reflect.Value) mapIter {
-	ret := mapIter{}
-	(*hackMapIter)(unsafe.Pointer(&ret.MapIter)).m = rv
-	return ret
+	return mapIter{*rv.MapRange()}
 }
 
 func (m *mapIter) Next() (unsafe.Pointer, unsafe.Pointer) {
-	p := (*hackMapIter)(unsafe.Pointer(&m.MapIter))
-	if p.initialized() {
-		return p.Next()
-	}
 	// use reflect.Next to initialize hitter
-	// then we no need to bind mapiterinit
+	// then we no need to bind mapiterinit, mapiternext
 	m.MapIter.Next()
+	p := (*hackMapIter)(unsafe.Pointer(&m.MapIter))
 	return p.hitter.k, p.hitter.v
 }
 
@@ -221,28 +214,19 @@ func rtTypePtr(rt reflect.Type) uintptr {
 	return (*iface)(unsafe.Pointer(&rt)).data
 }
 
-// same as reflect.StringHeader
-type stringHeader struct {
-	Data uintptr
-	Len  int
-}
-
-// same as reflect.SliceHeader
 type sliceHeader struct {
-	Data uintptr
+	Data unsafe.Pointer
 	Len  int
 	Cap  int
 }
 
-// UnsafePointer ... for passing checkptr
-// `p := unsafe.Pointer(h.Data)` is NOT allowed when testing with -race
-func (h *sliceHeader) UnsafePointer() unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(h))
+// zerobase is the Data pointer of an empty slice.
+// For slice, Data should point to the zerobase var in `runtime`
+// so that it can represent as []type{} instead of []type(nil).
+var zerobase = unsafe.Pointer(unsafe.SliceData(make([]byte, 0)))
+
+func (h *sliceHeader) Zero() {
+	h.Len = 0
+	h.Cap = 0
+	h.Data = zerobase
 }
-
-//go:linkname mallocgc runtime.mallocgc
-func mallocgc(size uintptr, typ unsafe.Pointer, needzero bool) unsafe.Pointer
-
-//go:noescape
-//go:linkname mapiternext runtime.mapiternext
-func mapiternext(it unsafe.Pointer)

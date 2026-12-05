@@ -56,14 +56,16 @@ func EncodedSize(v interface{}) int {
 	return n
 }
 
-func Encode(b []byte, v interface{}) (n int, err error) {
+func Append(b []byte, v interface{}) ([]byte, error) {
 	panicIfHackErr()
+
+	var err error
 	rv := reflect.ValueOf(v)
 	sd := getStructDesc(rv) // copy get and create funcs here for inlining
 	if sd == nil {
 		sd, err = createStructDesc(rv)
 		if err != nil {
-			return 0, err
+			return b, err
 		}
 	}
 	// get underlying pointer
@@ -79,14 +81,13 @@ func Encode(b []byte, v interface{}) (n int, err error) {
 		// it checks in createStructDesc
 		p = rvPtr(rv)
 	}
-	e := tEncoder{}
-	return e.Encode(b, p, sd)
+	return appendStruct(&tType{Sd: sd}, b, p)
 }
 
 func Decode(b []byte, v interface{}) (int, error) {
 	panicIfHackErr()
 	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Ptr {
+	if rv.Kind() != reflect.Pointer {
 		return 0, errors.New("not a pointer")
 	}
 	if rv.IsNil() {
@@ -100,7 +101,7 @@ func Decode(b []byte, v interface{}) (int, error) {
 		return 0, err
 	}
 	d := decoderPool.Get().(*tDecoder)
-	n, err := d.Decode(b, rvUnsafePointer(rv), sd, maxDepthLimit)
+	n, err := d.Decode(b, rv.UnsafePointer(), sd, maxDepthLimit)
 	decoderPool.Put(d)
 	return n, err
 }

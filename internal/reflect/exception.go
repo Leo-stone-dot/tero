@@ -25,18 +25,28 @@ import (
 var (
 	errDepthLimitExceeded = thrift.NewProtocolException(thrift.DEPTH_LIMIT, "depth limit exceeded")
 	errNegativeSize       = thrift.NewProtocolException(thrift.NEGATIVE_SIZE, "negative size")
+	errSizeOverflow       = thrift.NewProtocolException(thrift.SIZE_LIMIT, "size overflows int")
 )
 
-// tProtocolException implements TProtocolException of apache thrift
-type tProtocolException struct {
-	t int
-	m string
+func newUnknownTypeException(t ttype) error {
+	return thrift.NewProtocolException(thrift.INVALID_DATA, fmt.Sprintf("unknown data type %d", t))
 }
 
 func newRequiredFieldNotSetException(name string) error {
 	return thrift.NewProtocolException(
 		thrift.INVALID_DATA,
 		fmt.Sprintf("required field %q is not set", name),
+	)
+}
+
+// newSizeExceedsBufferException is returned when a decoded length or element
+// count is larger than the remaining buffer can possibly hold. Unlike
+// io.ErrShortBuffer (which only means more bytes are needed), it signals the
+// size field itself is bogus, so the data is most likely corrupted.
+func newSizeExceedsBufferException(size, remain int) error {
+	return thrift.NewProtocolException(
+		thrift.SIZE_LIMIT,
+		fmt.Sprintf("decoded size %d exceeds remaining buffer %d, data may be corrupted", size, remain),
 	)
 }
 

@@ -21,7 +21,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"github.com/cloudwego/frugal/internal/assert"
 )
 
 func init() {
@@ -69,11 +69,6 @@ func initTestTypesForBenchmark() *TestTypesForBenchmark {
 	return ret
 }
 
-func appendInt32Field(b []byte, fid uint16, v uint32) []byte {
-	b = append(b, byte(tI32), byte(fid>>8), byte(fid)) // type and fid
-	return append(b, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
-}
-
 func appendStringField(b []byte, fid uint16, s string) []byte {
 	l := uint32(len(s))
 	b = append(b, byte(tSTRING), byte(fid>>8), byte(fid), // type and fid
@@ -81,13 +76,13 @@ func appendStringField(b []byte, fid uint16, s string) []byte {
 	return append(b, s...)
 }
 
-func BenchmarkEncode(b *testing.B) {
+func BenchmarkAppend(b *testing.B) {
 	p := initTestTypesForBenchmark()
 	n := EncodedSize(p)
-	buf := make([]byte, n)
+	buf := make([]byte, 0, n)
 	b.SetBytes(int64(n))
 	for i := 0; i < b.N; i++ {
-		_, _ = Encode(buf, p)
+		_, _ = Append(buf, p)
 	}
 }
 
@@ -107,17 +102,18 @@ func BenchmarkDecode(b *testing.B) {
 	if n <= 0 {
 		b.Fatal(n)
 	}
+	var err error
 	buf := make([]byte, n)
 	b.SetBytes(int64(n))
-	_, err := Encode(buf, p)
-	require.NoError(b, err)
+	buf, err = Append(buf[:0], p)
+	assert.Nil(b, err)
 
 	p0 := NewTestTypesForBenchmark()
 	for i := 0; i < b.N; i++ {
 		p0.InitDefault()
 		_, _ = Decode(buf, p0)
 		if checkBenchmarkDecodeResult {
-			require.Equal(b, p0, p)
+			assert.DeepEqual(b, p0, p)
 		}
 	}
 }
