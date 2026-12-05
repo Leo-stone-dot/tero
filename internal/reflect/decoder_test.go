@@ -23,17 +23,12 @@ import (
 	"math"
 	"math/rand"
 	"testing"
-	"time"
 	"unsafe"
 
 	"github.com/cloudwego/frugal/internal/assert"
 	"github.com/cloudwego/frugal/internal/defs"
 	"github.com/cloudwego/gopkg/protocol/thrift"
 )
-
-func init() {
-	rand.Seed(time.Now().Unix())
-}
 
 func TestDecode(t *testing.T) {
 	type testcase struct {

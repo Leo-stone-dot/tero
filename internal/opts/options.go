@@ -22,12 +22,12 @@ type Options struct {
 	MaxPretouchDepth int
 }
 
-func (self *Options) CanInline(sp int, pc int) bool {
-	return (self.MaxInlineDepth > sp || self.MaxInlineDepth == 0) && (self.MaxInlineILSize > pc || self.MaxInlineILSize == 0)
+func (o *Options) CanInline(sp int, pc int) bool {
+	return (o.MaxInlineDepth > sp || o.MaxInlineDepth == 0) && (o.MaxInlineILSize > pc || o.MaxInlineILSize == 0)
 }
 
-func (self *Options) CanPretouch(d int) bool {
-	return self.MaxPretouchDepth > d || self.MaxPretouchDepth == 0
+func (o *Options) CanPretouch(d int) bool {
+	return o.MaxPretouchDepth > d || o.MaxPretouchDepth == 0
 }
 
 func GetDefaultOptions() Options {

@@ -68,7 +68,7 @@ func Pretouch(vt reflect.Type, options ...Option) error {
 		fn(&o)
 	}
 
-	for vt.Kind() == reflect.Ptr {
+	for vt.Kind() == reflect.Pointer {
 		vt = vt.Elem()
 	}
 

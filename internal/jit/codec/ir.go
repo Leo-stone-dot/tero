@@ -1017,7 +1017,8 @@ func optimizeEncIR(ir *encIR) {
 	}
 	// Fuse consecutive eSeek and eSizeConst inside basic blocks (turning absorbed ops into eNop).
 	for i := 0; i < n; i++ {
-		if ir.ins[i].op == eSeek {
+		switch ir.ins[i].op {
+		case eSeek:
 			total := ir.ins[i].iv
 			j := i + 1
 			for j < n && !targets[j] && (ir.ins[j].op == eSeek || ir.ins[j].op == eNop) {
@@ -1032,7 +1033,7 @@ func optimizeEncIR(ir *encIR) {
 			} else {
 				ir.ins[i].iv = total
 			}
-		} else if ir.ins[i].op == eSizeConst {
+		case eSizeConst:
 			total := ir.ins[i].iv
 			j := i + 1
 			for j < n && !targets[j] && (ir.ins[j].op == eSizeConst || ir.ins[j].op == eNop) {

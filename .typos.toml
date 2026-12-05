@@ -7,3 +7,5 @@ extend-exclude = ["go.mod", "go.sum", "fuzz/go.mod", "fuzz/go.sum"]
 Pn = "Pn"
 worl = "worl"
 typ = "typ"
+SCAP = "SCAP"
+nd = "nd"

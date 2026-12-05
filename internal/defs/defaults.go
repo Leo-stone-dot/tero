@@ -32,10 +32,10 @@ func GetDefaultInitializer(vt reflect.Type) (unsafe.Pointer, error) {
 
 	/* element type and pointer type */
 	et := vt
-	pt := reflect.PtrTo(vt)
+	pt := reflect.PointerTo(vt)
 
 	/* dereference the type */
-	for et.Kind() == reflect.Ptr {
+	for et.Kind() == reflect.Pointer {
 		pt = et
 		et = et.Elem()
 	}
