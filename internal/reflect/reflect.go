@@ -99,8 +99,14 @@ func Decode(b []byte, v interface{}) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	p := rvUnsafePointer(rv)
+	if sd.hasInitFunc {
+		f := sd.initFunc
+		updateIface(unsafe.Pointer(&f), p)
+		f.InitDefault()
+	}
 	d := decoderPool.Get().(*tDecoder)
-	n, err := d.Decode(b, rvUnsafePointer(rv), sd, maxDepthLimit)
+	n, err := d.Decode(b, p, sd, maxDepthLimit)
 	decoderPool.Put(d)
 	return n, err
 }

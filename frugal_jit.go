@@ -1,7 +1,7 @@
-//go:build !go1.24 && amd64 && !windows
+//go:build (arm64 || amd64) && !race && !appengine
 
 /*
- * Copyright 2024 CloudWeGo Authors
+ * Copyright 2026 CloudWeGo Authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,12 +22,8 @@ import (
 	"os"
 	"reflect"
 	"strconv"
-	"sync"
 
-	"github.com/cloudwego/frugal/internal/jit/decoder"
-	"github.com/cloudwego/frugal/internal/jit/encoder"
-	"github.com/cloudwego/frugal/internal/jit/rt"
-	"github.com/cloudwego/frugal/internal/jit/utils"
+	"github.com/cloudwego/frugal/internal/jit/codec"
 	"github.com/cloudwego/frugal/internal/opts"
 	"github.com/cloudwego/gopkg/protocol/thrift"
 )
@@ -41,90 +37,68 @@ func init() {
 }
 
 func jitEncodedSize(val interface{}) int {
-	return encoder.EncodedSize(val)
+	return codec.EncodedSize(val)
 }
 
 func jitEncodeObject(buf []byte, w thrift.NocopyWriter, val interface{}) (int, error) {
-	return encoder.EncodeObject(buf, w, val)
+	return codec.EncodeObject(buf, w, val)
 }
 
 func jitDecodeObject(buf []byte, val interface{}) (int, error) {
-	return decoder.DecodeObject(buf, val)
-}
-
-type _Ty struct {
-	d  int
-	ty *rt.GoType
-}
-
-var (
-	typool sync.Pool
-)
-
-func newty(ty *rt.GoType, d int) *_Ty {
-	if v := typool.Get(); v == nil {
-		return &_Ty{d, ty}
-	} else {
-		r := v.(*_Ty)
-		r.d, r.ty = d, ty
-		return r
-	}
+	return codec.DecodeObject(buf, val)
 }
 
 // Pretouch compiles vt ahead-of-time to avoid JIT compilation on-the-fly, in
 // order to reduce the first-hit latency.
 func Pretouch(vt reflect.Type, options ...Option) error {
-	if nojit {
+	if nojit || vt == nil {
 		return nil
 	}
-	d := 0
 	o := opts.GetDefaultOptions()
-
-	/* apply all the options */
 	for _, fn := range options {
 		fn(&o)
 	}
 
-	/* unpack the type */
-	v := make(map[*rt.GoType]bool)
-	t := rt.Dereference(rt.UnpackType(vt))
+	for vt.Kind() == reflect.Ptr {
+		vt = vt.Elem()
+	}
 
-	/* add the root type */
-	q := utils.NewQueue()
-	q.Enqueue(newty(t, 1))
+	type item struct {
+		t reflect.Type
+		d int
+	}
+	visited := make(map[reflect.Type]bool)
+	queue := []item{{t: vt, d: 1}}
 
-	/* BFS the type tree */
-	for !q.Empty() {
-		ty := q.Dequeue().(*_Ty)
-		tv, err := decoder.Pretouch(ty.ty, o)
-
-		/* also pretouch the encoder */
-		if err == nil {
-			err = encoder.Pretouch(ty.ty, o)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur.t] {
+			continue
 		}
+		visited[cur.t] = true
 
-		/* mark the type as been visited */
-		d, v[ty.ty] = ty.d, true
-		typool.Put(ty)
-
-		/* check for errors */
+		decDefers, err := codec.PretouchDecoder(cur.t, o)
 		if err != nil {
 			return err
 		}
-
-		/* check for cutoff conditions */
-		if !o.CanPretouch(d) {
+		encDefers, err := codec.PretouchEncoder(cur.t, o)
+		if err != nil {
+			return err
+		}
+		if !o.CanPretouch(cur.d) {
 			continue
 		}
-
-		/* add all the not visited sub-types */
-		for s := range tv {
-			if t = rt.UnpackType(s); !v[t] {
-				q.Enqueue(newty(t, d+1))
+		for s := range decDefers {
+			if !visited[s] {
+				queue = append(queue, item{t: s, d: cur.d + 1})
+			}
+		}
+		for s := range encDefers {
+			if !visited[s] {
+				queue = append(queue, item{t: s, d: cur.d + 1})
 			}
 		}
 	}
-
-	/* completed with no errors */
 	return nil
 }

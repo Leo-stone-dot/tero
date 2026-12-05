@@ -1,0 +1,1244 @@
+//go:build arm64 || amd64
+
+/*
+ * Copyright 2026 CloudWeGo Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package codec
+
+import (
+	"fmt"
+	"math"
+	"unsafe"
+
+	"github.com/cloudwego/frugal/internal/jit/vm"
+	"github.com/cloudwego/iasm/expr"
+	"github.com/cloudwego/iasm/x86_64"
+)
+
+func xPtr(r x86_64.Register64, off int32) *x86_64.MemoryOperand {
+	return x86_64.Ptr(r, off)
+}
+
+func xSib(base, idx x86_64.Register64, scale uint8, disp int32) *x86_64.MemoryOperand {
+	return x86_64.Sib(base, idx, scale, disp)
+}
+
+func fitsInt32(v int64) bool {
+	return v >= math.MinInt32 && v <= math.MaxInt32
+}
+
+// --- AMD64 Leaf-Frame Encoder Codegen ---
+// Reserved (NEVER touched): RSP, RBP (FP), R14 (g), XMM15.
+// Dedicated: R15=CTX, R12=BUF, R13=BLEN, RBX=POS, R8=WP, R9=ST.
+
+type encGenX64 struct {
+	p       *x86_64.Program
+	ir      *encIR
+	lStart  *x86_64.Label
+	lbl     []*x86_64.Label
+	lNoMem  *x86_64.Label
+	lDone   *x86_64.Label
+	lErrOut *x86_64.Label
+	seq     int
+}
+
+func (g *encGenX64) newLabel(prefix string) *x86_64.Label {
+	g.seq++
+	return x86_64.CreateLabel(fmt.Sprintf("%s_%d", prefix, g.seq))
+}
+
+func emitEncoderAMD64(ir *encIR) ([]byte, error) {
+	p := x86_64.DefaultArch.CreateProgram()
+	defer p.Free()
+
+	g := &encGenX64{
+		p:       p,
+		ir:      ir,
+		lStart:  x86_64.CreateLabel("_start"),
+		lbl:     make([]*x86_64.Label, len(ir.ins)+1),
+		lNoMem:  x86_64.CreateLabel("_nomem"),
+		lDone:   x86_64.CreateLabel("_done"),
+		lErrOut: x86_64.CreateLabel("_errout"),
+	}
+	for _, in := range ir.ins {
+		if in.isBranch() && in.to >= 0 && in.to <= len(ir.ins) && g.lbl[in.to] == nil {
+			g.lbl[in.to] = x86_64.CreateLabel(fmt.Sprintf("_ir_%d", in.to))
+		}
+	}
+
+	p.Link(g.lStart)
+	g.emitLoadCtx()
+
+	for pc, in := range ir.ins {
+		if g.lbl[pc] != nil {
+			p.Link(g.lbl[pc])
+		}
+		g.emitInstr(in)
+	}
+	if g.lbl[len(ir.ins)] != nil {
+		p.Link(g.lbl[len(ir.ins)])
+	}
+
+	p.Link(g.lDone)
+	g.emitSaveCtx()
+	p.XORL(x86_64.EAX, x86_64.EAX) // ExitDone = 0
+	p.RET()
+
+	p.Link(g.lNoMem)
+	p.MOVQ(int64(vm.ErrNoMem), xPtr(x86_64.R15, vm.EncOffErrCode))
+	p.Link(g.lErrOut)
+	g.emitSaveCtx()
+	p.MOVL(int64(vm.ExitError), x86_64.EAX)
+	p.RET()
+
+	return p.Assemble(0), nil
+}
+
+func (g *encGenX64) emitLoadCtx() {
+	p := g.p
+	p.MOVQ(x86_64.RDI, x86_64.R15)
+	p.MOVQ(xPtr(x86_64.R15, vm.EncOffBufPtr), x86_64.R12)
+	p.MOVQ(xPtr(x86_64.R15, vm.EncOffBufLen), x86_64.R13)
+	p.MOVQ(xPtr(x86_64.R15, vm.EncOffPos), x86_64.RBX)
+	p.MOVQ(xPtr(x86_64.R15, vm.EncOffWP), x86_64.R8)
+	p.MOVQ(xPtr(x86_64.R15, vm.EncOffST), x86_64.R9)
+}
+
+func (g *encGenX64) emitSaveCtx() {
+	p := g.p
+	p.MOVQ(x86_64.RBX, xPtr(x86_64.R15, vm.EncOffPos))
+	p.MOVQ(x86_64.R8, xPtr(x86_64.R15, vm.EncOffWP))
+	p.MOVQ(x86_64.R9, xPtr(x86_64.R15, vm.EncOffST))
+}
+
+func (g *encGenX64) emitVMExit(exitCode int64, resumeLbl *x86_64.Label) {
+	p := g.p
+	p.LEAQ(x86_64.Ref(resumeLbl), x86_64.RAX)
+	p.LEAQ(x86_64.Ref(g.lStart), x86_64.RDX)
+	p.SUBQ(x86_64.RDX, x86_64.RAX)
+	p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.EncOffResumeOff))
+	g.emitSaveCtx()
+	p.MOVL(exitCode, x86_64.EAX)
+	p.RET()
+}
+
+func (g *encGenX64) emitInlineCopy(dst, src, length x86_64.Register64) {
+	p := g.p
+	l8 := g.newLabel("cp8")
+	l1 := g.newLabel("cp1")
+	lDone := g.newLabel("cpdone")
+	p.TESTQ(length, length)
+	p.JZ(lDone)
+	p.Link(l8)
+	p.CMPQ(int64(8), length)
+	p.JB(l1)
+	p.MOVQ(xPtr(src, 0), x86_64.RAX)
+	p.MOVQ(x86_64.RAX, xPtr(dst, 0))
+	p.ADDQ(int64(8), src)
+	p.ADDQ(int64(8), dst)
+	p.SUBQ(int64(8), length)
+	p.JMP(l8)
+	p.Link(l1)
+	p.TESTQ(length, length)
+	p.JZ(lDone)
+	p.MOVB(xPtr(src, 0), x86_64.AL)
+	p.MOVB(x86_64.AL, xPtr(dst, 0))
+	p.ADDQ(int64(1), src)
+	p.ADDQ(int64(1), dst)
+	p.SUBQ(int64(1), length)
+	p.JNZ(l1)
+	p.Link(lDone)
+}
+
+func (g *encGenX64) emitLoadEncStackBase(dst x86_64.Register64) {
+	p := g.p
+	lHave := g.newLabel("ehstk")
+	p.MOVQ(xPtr(x86_64.R15, vm.EncOffStackPtr), dst)
+	p.TESTQ(dst, dst)
+	p.JNZ(lHave)
+	p.LEAQ(xPtr(x86_64.R15, vm.EncOffInlineStack), dst)
+	p.Link(lHave)
+}
+
+func (g *encGenX64) emitInstr(in encInstr) {
+	p := g.p
+	switch in.op {
+	case eNop:
+		return
+	case eHalt:
+		p.JMP(g.lDone)
+	case eGoto:
+		p.JMP(g.lbl[in.to])
+	case eIfHasBuf:
+		p.TESTQ(x86_64.R12, x86_64.R12)
+		p.JNZ(g.lbl[in.to])
+	case eSizeConst:
+		if fitsInt32(in.iv) {
+			p.ADDQ(in.iv, x86_64.RBX)
+		} else {
+			p.MOVQ(in.iv, x86_64.RAX)
+			p.ADDQ(x86_64.RAX, x86_64.RBX)
+		}
+	case eSizeDyn:
+		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RAX)
+		switch in.iv {
+		case 1:
+		case 2:
+			p.SHLQ(1, x86_64.RAX)
+		case 4:
+			p.SHLQ(2, x86_64.RAX)
+		case 8:
+			p.SHLQ(3, x86_64.RAX)
+		default:
+			p.IMULQ(in.iv, x86_64.RAX, x86_64.RAX)
+		}
+		p.ADDQ(x86_64.RAX, x86_64.RBX)
+	case eSizeCheck:
+		p.LEAQ(xPtr(x86_64.RBX, int32(in.iv)), x86_64.RAX)
+		p.CMPQ(x86_64.R13, x86_64.RAX)
+		p.JA(g.lNoMem)
+	case eWriteByte:
+		p.MOVB(in.iv&0xff, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(1), x86_64.RBX)
+	case eWriteHdr:
+		p.MOVB(int64(in.uv)&0xff, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		idBE := ((in.iv & 0xff) << 8) | ((in.iv >> 8) & 0xff)
+		p.MOVW(idBE, xSib(x86_64.R12, x86_64.RBX, 1, 1))
+		p.ADDQ(int64(3), x86_64.RBX)
+	case eWriteZero32:
+		p.MOVL(int64(0), xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+	case eWriteScalar:
+		switch in.iv {
+		case 1:
+			p.MOVB(xPtr(x86_64.R8, 0), x86_64.AL)
+			p.MOVB(x86_64.AL, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+			p.ADDQ(int64(1), x86_64.RBX)
+		case 2:
+			p.MOVW(xPtr(x86_64.R8, 0), x86_64.AX)
+			p.ROLW(8, x86_64.AX)
+			p.MOVW(x86_64.AX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+			p.ADDQ(int64(2), x86_64.RBX)
+		case 4:
+			p.MOVL(xPtr(x86_64.R8, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+			p.ADDQ(int64(4), x86_64.RBX)
+		case 8:
+			p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RAX)
+			p.BSWAPQ(x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+			p.ADDQ(int64(8), x86_64.RBX)
+		}
+	case eWriteEnum:
+		p.MOVL(xPtr(x86_64.R8, 0), x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+	case eWriteStr:
+		lCopy := g.newLabel("wscopy")
+		lAfter := g.newLabel("wsafter")
+		lRes := g.newLabel("wsres")
+		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RSI) // src
+		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RCX) // len
+		p.LEAQ(xSib(x86_64.RBX, x86_64.RCX, 1, 4), x86_64.RAX)
+		p.CMPQ(x86_64.R13, x86_64.RAX)
+		p.JA(g.lNoMem)
+		p.MOVL(x86_64.ECX, x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+		p.TESTQ(x86_64.RCX, x86_64.RCX)
+		p.JZ(lAfter)
+		p.CMPQ(int64(4096), x86_64.RCX)
+		p.JB(lCopy)
+		p.CMPQ(int64(0), xPtr(x86_64.R15, vm.EncOffHasNoCopy))
+		p.JE(lCopy)
+		p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.EncOffArg1))
+		p.MOVQ(x86_64.RSI, xPtr(x86_64.R15, vm.EncOffArg2))
+		g.emitVMExit(vm.ExitWriteNoCopy, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+		p.JMP(lAfter)
+		p.Link(lCopy)
+		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RDI)
+		p.ADDQ(x86_64.RCX, x86_64.RBX)
+		g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+		p.Link(lAfter)
+	case eWritePrimSlice:
+		lNil := g.newLabel("psnil")
+		lDone := g.newLabel("psdone")
+		lLoop := g.newLabel("psloop")
+		p.LEAQ(xPtr(x86_64.RBX, 5), x86_64.RAX)
+		p.CMPQ(x86_64.R13, x86_64.RAX)
+		p.JA(g.lNoMem)
+		p.MOVB(int64(in.uv)&0xff, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(1), x86_64.RBX)
+		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RSI)
+		p.TESTQ(x86_64.RSI, x86_64.RSI)
+		p.JZ(lNil)
+		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RCX) // cnt
+		p.MOVL(x86_64.ECX, x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+		p.TESTQ(x86_64.RCX, x86_64.RCX)
+		p.JZ(lDone)
+		p.MOVQ(x86_64.RCX, x86_64.RDX)
+		switch in.iv {
+		case 2:
+			p.SHLQ(1, x86_64.RDX)
+		case 4:
+			p.SHLQ(2, x86_64.RDX)
+		case 8:
+			p.SHLQ(3, x86_64.RDX)
+		}
+		p.LEAQ(xSib(x86_64.RBX, x86_64.RDX, 1, 0), x86_64.RAX)
+		p.CMPQ(x86_64.R13, x86_64.RAX)
+		p.JA(g.lNoMem)
+		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RDI)
+		p.ADDQ(x86_64.RDX, x86_64.RBX)
+		if in.iv == 1 {
+			g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+		} else {
+			p.Link(lLoop)
+			switch {
+			case in.iv == 2:
+				p.MOVW(xPtr(x86_64.RSI, 0), x86_64.AX)
+				p.ROLW(8, x86_64.AX)
+				p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(2), x86_64.RSI)
+				p.ADDQ(int64(2), x86_64.RDI)
+			case in.iv == 4 && in.aux == 0:
+				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+				p.BSWAPL(x86_64.EAX)
+				p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(4), x86_64.RSI)
+				p.ADDQ(int64(4), x86_64.RDI)
+			case in.iv == 4 && in.aux == 1:
+				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+				p.BSWAPL(x86_64.EAX)
+				p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(8), x86_64.RSI)
+				p.ADDQ(int64(4), x86_64.RDI)
+			case in.iv == 8:
+				p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
+				p.BSWAPQ(x86_64.RAX)
+				p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(8), x86_64.RSI)
+				p.ADDQ(int64(8), x86_64.RDI)
+			}
+			p.SUBQ(int64(1), x86_64.RCX)
+			p.JNZ(lLoop)
+		}
+		p.JMP(lDone)
+		p.Link(lNil)
+		p.MOVL(int64(0), xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+		p.Link(lDone)
+	case eSeek:
+		if fitsInt32(in.iv) {
+			p.ADDQ(in.iv, x86_64.R8)
+		} else {
+			p.MOVQ(in.iv, x86_64.RAX)
+			p.ADDQ(x86_64.RAX, x86_64.R8)
+		}
+	case ePush:
+		lRetry := g.newLabel("epretry")
+		lOk := g.newLabel("epok")
+		lRel := g.newLabel("eprel")
+		p.Link(lRetry)
+		p.CMPQ(xPtr(x86_64.R15, vm.EncOffStackCap), x86_64.R9)
+		p.JB(lOk)
+		g.emitVMExit(vm.ExitGrowStack, lRel)
+		p.Link(lRel)
+		g.emitLoadCtx()
+		p.JMP(lRetry)
+		p.Link(lOk)
+		g.emitLoadEncStackBase(x86_64.RAX)
+		p.MOVQ(x86_64.R9, x86_64.RDX)
+		p.SHLQ(4, x86_64.RDX)
+		p.MOVQ(x86_64.R8, xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameWP))
+		p.ADDQ(int64(1), x86_64.R9)
+	case ePop:
+		p.SUBQ(int64(1), x86_64.R9)
+		g.emitLoadEncStackBase(x86_64.RAX)
+		p.MOVQ(x86_64.R9, x86_64.RDX)
+		p.SHLQ(4, x86_64.RDX)
+		p.MOVQ(xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameWP), x86_64.R8)
+	case eDeref:
+		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.R8)
+	case eIfNil:
+		p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+		p.JE(g.lbl[in.to])
+	case eIfEqImm:
+		switch in.uv {
+		case 1:
+			p.MOVZBQ(xPtr(x86_64.R8, 0), x86_64.RAX)
+		case 2:
+			p.MOVZWQ(xPtr(x86_64.R8, 0), x86_64.RAX)
+		case 4:
+			p.MOVL(xPtr(x86_64.R8, 0), x86_64.EAX)
+		case 8:
+			p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RAX)
+		}
+		if fitsInt32(in.iv) {
+			p.CMPQ(in.iv, x86_64.RAX)
+		} else {
+			p.MOVQ(in.iv, x86_64.RDX)
+			p.CMPQ(x86_64.RDX, x86_64.RAX)
+		}
+		p.JE(g.lbl[in.to])
+	case eIfEqStr:
+		lit := []byte(in.str)
+		g.ir.strLit = append(g.ir.strLit, lit)
+		lNot := g.newLabel("strneq")
+		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RCX)
+		p.CMPQ(int64(len(lit)), x86_64.RCX)
+		p.JNE(lNot)
+		if len(lit) == 0 {
+			p.JMP(g.lbl[in.to])
+		} else {
+			lCmp := g.newLabel("strcmp")
+			p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RSI)
+			p.MOVQ(uintptr(unsafe.Pointer(&lit[0])), x86_64.RDI)
+			p.Link(lCmp)
+			p.MOVB(xPtr(x86_64.RSI, 0), x86_64.AL)
+			p.CMPB(xPtr(x86_64.RDI, 0), x86_64.AL)
+			p.JNE(lNot)
+			p.ADDQ(int64(1), x86_64.RSI)
+			p.ADDQ(int64(1), x86_64.RDI)
+			p.SUBQ(int64(1), x86_64.RCX)
+			p.JNZ(lCmp)
+			p.JMP(g.lbl[in.to])
+		}
+		p.Link(lNot)
+	case eListIfEmpty:
+		p.CMPQ(int64(0), xPtr(x86_64.R8, 8))
+		p.JE(g.lbl[in.to])
+	case eListBegin:
+		lRetry := g.newLabel("lbretry")
+		lOk := g.newLabel("lbok")
+		lRel := g.newLabel("lbrel")
+		p.Link(lRetry)
+		p.CMPQ(xPtr(x86_64.R15, vm.EncOffStackCap), x86_64.R9)
+		p.JB(lOk)
+		g.emitVMExit(vm.ExitGrowStack, lRel)
+		p.Link(lRel)
+		g.emitLoadCtx()
+		p.JMP(lRetry)
+		p.Link(lOk)
+		g.emitLoadEncStackBase(x86_64.RAX)
+		p.MOVQ(x86_64.R9, x86_64.RDX)
+		p.SHLQ(4, x86_64.RDX)
+		p.MOVQ(x86_64.R8, xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameWP))
+		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RCX)
+		p.MOVQ(x86_64.RCX, xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameLn))
+		p.ADDQ(int64(1), x86_64.R9)
+		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.R8)
+	case eListNext:
+		lDone := g.newLabel("lndone")
+		lRes := g.newLabel("lnres")
+		p.LEAQ(xPtr(x86_64.R9, -1), x86_64.RDX)
+		p.SHLQ(4, x86_64.RDX)
+		g.emitLoadEncStackBase(x86_64.RAX)
+		p.MOVQ(xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameLn), x86_64.RCX)
+		p.SUBQ(int64(1), x86_64.RCX)
+		p.JZ(lDone)
+		p.MOVQ(x86_64.RCX, xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameLn))
+		p.ADDQ(in.iv, x86_64.R8)
+		p.SUBQ(int64(1), xPtr(x86_64.R15, vm.EncOffLoopBudget))
+		p.JNZ(g.lbl[in.to])
+		g.emitVMExit(vm.ExitYield, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+		p.JMP(g.lbl[in.to])
+		p.Link(lDone)
+	case eMeasureMap:
+		lRes := g.newLabel("mmres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
+		g.emitVMExit(vm.ExitMeasureMap, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case eEncodeMap:
+		lRes := g.newLabel("emres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
+		g.emitVMExit(vm.ExitEncodeMap, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case eEncodeDefer:
+		lRes := g.newLabel("edres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
+		g.emitVMExit(vm.ExitEncodeDefer, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case eCheckUnique:
+		lRes := g.newLabel("cures")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
+		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.EncOffArg1))
+		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.EncOffArg2))
+		g.emitVMExit(vm.ExitCheckUnique, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	}
+}
+
+// --- AMD64 Leaf-Frame Decoder Codegen ---
+// Reserved (NEVER touched): RSP, RBP (FP), R14 (g), XMM15.
+// Dedicated: R15=CTX, R12=BUF, R13=BLEN, RBX=IC, R8=WP, R9=OBJ(ObjOff<<32|ObjIdx), R10=TAG, R11=FID.
+
+type x64SwitchTab struct {
+	ref  *x86_64.Label
+	tgts []*x86_64.Label
+}
+
+type decGenX64 struct {
+	p        *x86_64.Program
+	ir       *decIR
+	lStart   *x86_64.Label
+	lbl      []*x86_64.Label
+	lDone    *x86_64.Label
+	lEOF     *x86_64.Label
+	lTypeErr *x86_64.Label
+	lOverErr *x86_64.Label
+	lErrOut  *x86_64.Label
+	tabs     []x64SwitchTab
+	seq      int
+}
+
+func (g *decGenX64) newLabel(prefix string) *x86_64.Label {
+	g.seq++
+	return x86_64.CreateLabel(fmt.Sprintf("%s_%d", prefix, g.seq))
+}
+
+func emitDecoderAMD64(ir *decIR) ([]byte, error) {
+	p := x86_64.DefaultArch.CreateProgram()
+	defer p.Free()
+
+	g := &decGenX64{
+		p:        p,
+		ir:       ir,
+		lStart:   x86_64.CreateLabel("_dstart"),
+		lbl:      make([]*x86_64.Label, len(ir.ins)+1),
+		lDone:    x86_64.CreateLabel("_ddone"),
+		lEOF:     x86_64.CreateLabel("_deof"),
+		lTypeErr: x86_64.CreateLabel("_dtypeerr"),
+		lOverErr: x86_64.CreateLabel("_dovererr"),
+		lErrOut:  x86_64.CreateLabel("_derrout"),
+	}
+	ensure := func(pc int) {
+		if pc >= 0 && pc <= len(ir.ins) && g.lbl[pc] == nil {
+			g.lbl[pc] = x86_64.CreateLabel(fmt.Sprintf("_dir_%d", pc))
+		}
+	}
+	for _, in := range ir.ins {
+		switch in.op {
+		case dDenseSwitch:
+			for _, t := range in.sw {
+				if t >= 0 {
+					ensure(t)
+				}
+			}
+		case dSparseSwitch:
+			half := len(in.sw) / 2
+			for _, t := range in.sw[half:] {
+				if t >= 0 {
+					ensure(t)
+				}
+			}
+		default:
+			if in.isBranch() {
+				ensure(in.to)
+			}
+		}
+	}
+
+	p.Link(g.lStart)
+	g.emitLoadCtx()
+
+	for pc, in := range ir.ins {
+		if g.lbl[pc] != nil {
+			p.Link(g.lbl[pc])
+		}
+		g.emitInstr(in)
+	}
+	if g.lbl[len(ir.ins)] != nil {
+		p.Link(g.lbl[len(ir.ins)])
+	}
+
+	p.Link(g.lDone)
+	g.emitSaveCtx()
+	p.XORL(x86_64.EAX, x86_64.EAX)
+	p.RET()
+
+	p.Link(g.lEOF)
+	p.MOVQ(int64(vm.ErrEOF), xPtr(x86_64.R15, vm.DecOffErrCode))
+	p.JMP(g.lErrOut)
+
+	p.Link(g.lTypeErr)
+	p.MOVQ(int64(vm.ErrTypeMismatch), xPtr(x86_64.R15, vm.DecOffErrCode))
+	p.JMP(g.lErrOut)
+
+	p.Link(g.lOverErr)
+	p.MOVQ(int64(vm.ErrOversizedAlloc), xPtr(x86_64.R15, vm.DecOffErrCode))
+
+	p.Link(g.lErrOut)
+	g.emitSaveCtx()
+	p.MOVL(int64(vm.ExitError), x86_64.EAX)
+	p.RET()
+
+	// Link relative jump tables.
+	for _, tab := range g.tabs {
+		p.Link(tab.ref)
+		for _, t := range tab.tgts {
+			p.Long(expr.Ref(t).Sub(expr.Ref(tab.ref)))
+		}
+	}
+
+	return p.Assemble(0), nil
+}
+
+func (g *decGenX64) emitLoadCtx() {
+	p := g.p
+	p.MOVQ(x86_64.RDI, x86_64.R15)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffBufPtr), x86_64.R12)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffBufLen), x86_64.R13)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffIC), x86_64.RBX)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffWP), x86_64.R8)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffObjIdx), x86_64.R9)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffTag), x86_64.R10)
+}
+
+func (g *decGenX64) emitSaveCtx() {
+	p := g.p
+	p.MOVQ(x86_64.RBX, xPtr(x86_64.R15, vm.DecOffIC))
+	p.MOVQ(x86_64.R8, xPtr(x86_64.R15, vm.DecOffWP))
+	p.MOVQ(x86_64.R9, xPtr(x86_64.R15, vm.DecOffObjIdx))
+	p.MOVQ(x86_64.R10, xPtr(x86_64.R15, vm.DecOffTag))
+}
+
+func (g *decGenX64) emitVMExit(exitCode int64, resumeLbl *x86_64.Label) {
+	p := g.p
+	p.LEAQ(x86_64.Ref(resumeLbl), x86_64.RAX)
+	p.LEAQ(x86_64.Ref(g.lStart), x86_64.RDX)
+	p.SUBQ(x86_64.RDX, x86_64.RAX)
+	p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffResumeOff))
+	g.emitSaveCtx()
+	p.MOVL(exitCode, x86_64.EAX)
+	p.RET()
+}
+
+func (g *decGenX64) emitCheckAvail(n int32) {
+	p := g.p
+	p.LEAQ(xPtr(x86_64.RBX, n), x86_64.RAX)
+	p.CMPQ(x86_64.R13, x86_64.RAX)
+	p.JA(g.lEOF)
+}
+
+func (g *decGenX64) emitCheckWriteCap(retryLbl *x86_64.Label) {
+	p := g.p
+	lOk := g.newLabel("wcok")
+	lRel := g.newLabel("wcrel")
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffWriteLen), x86_64.RAX)
+	p.CMPQ(xPtr(x86_64.R15, vm.DecOffWriteCap), x86_64.RAX)
+	p.JB(lOk)
+	p.MOVQ(int64(0), xPtr(x86_64.R15, vm.DecOffArg0))
+	p.MOVQ(int64(1), xPtr(x86_64.R15, vm.DecOffArg1))
+	g.emitVMExit(vm.ExitFlushSlab, lRel)
+	p.Link(lRel)
+	g.emitLoadCtx()
+	p.JMP(retryLbl)
+	p.Link(lOk)
+}
+
+// emitAppendPtrWrite appends PtrWrite{R9(ObjIdx,ObjOff), srcFlag, srcOff32}. Clobbers RAX, RDX.
+func (g *decGenX64) emitAppendPtrWrite(srcFlag uint32, srcOffReg x86_64.Register32) {
+	p := g.p
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffWriteLen), x86_64.RAX)
+	p.LEAQ(xPtr(x86_64.R15, vm.DecOffInlineWrites), x86_64.RDX)
+	p.SHLQ(4, x86_64.RAX)
+	p.ADDQ(x86_64.RAX, x86_64.RDX)
+	p.MOVQ(x86_64.R9, xPtr(x86_64.RDX, vm.PtrWriteObjIdx))
+	p.MOVL(int64(srcFlag), xPtr(x86_64.RDX, vm.PtrWriteSrcFlag))
+	p.MOVL(srcOffReg, xPtr(x86_64.RDX, vm.PtrWriteSrcOff))
+	p.ADDQ(int64(1), xPtr(x86_64.R15, vm.DecOffWriteLen))
+}
+
+func (g *decGenX64) emitInlineCopy(dst, src, length x86_64.Register64) {
+	p := g.p
+	l8 := g.newLabel("dcp8")
+	l1 := g.newLabel("dcp1")
+	lDone := g.newLabel("dcpdone")
+	p.TESTQ(length, length)
+	p.JZ(lDone)
+	p.Link(l8)
+	p.CMPQ(int64(8), length)
+	p.JB(l1)
+	p.MOVQ(xPtr(src, 0), x86_64.RAX)
+	p.MOVQ(x86_64.RAX, xPtr(dst, 0))
+	p.ADDQ(int64(8), src)
+	p.ADDQ(int64(8), dst)
+	p.SUBQ(int64(8), length)
+	p.JMP(l8)
+	p.Link(l1)
+	p.TESTQ(length, length)
+	p.JZ(lDone)
+	p.MOVB(xPtr(src, 0), x86_64.AL)
+	p.MOVB(x86_64.AL, xPtr(dst, 0))
+	p.ADDQ(int64(1), src)
+	p.ADDQ(int64(1), dst)
+	p.SUBQ(int64(1), length)
+	p.JNZ(l1)
+	p.Link(lDone)
+}
+
+func (g *decGenX64) emitLoadDecStackBase(dst x86_64.Register64) {
+	p := g.p
+	lHave := g.newLabel("dhstk")
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffStackPtr), dst)
+	p.TESTQ(dst, dst)
+	p.JNZ(lHave)
+	p.LEAQ(xPtr(x86_64.R15, vm.DecOffInlineStack), dst)
+	p.Link(lHave)
+}
+
+// emitTopFrameAddr puts top DecFrame address into RDX. Clobbers RAX, RDX.
+func (g *decGenX64) emitTopFrameAddr() {
+	p := g.p
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffST), x86_64.RAX)
+	p.SUBQ(int64(1), x86_64.RAX)
+	p.LEAQ(xSib(x86_64.RAX, x86_64.RAX, 2, 0), x86_64.RAX) // 3*(ST-1)
+	p.SHLQ(3, x86_64.RAX)                                  // 24*(ST-1)
+	g.emitLoadDecStackBase(x86_64.RDX)
+	p.ADDQ(x86_64.RAX, x86_64.RDX)
+}
+
+func (g *decGenX64) emitInstr(in decInstr) {
+	p := g.p
+	switch in.op {
+	case dNop:
+		return
+	case dHalt:
+		p.JMP(g.lDone)
+	case dGoto:
+		p.JMP(g.lbl[in.to])
+	case dScalar:
+		g.emitCheckAvail(int32(in.iv))
+		switch in.iv {
+		case 1:
+			p.MOVB(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.AL)
+			p.MOVB(x86_64.AL, xPtr(x86_64.R8, 0))
+		case 2:
+			p.MOVW(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.AX)
+			p.ROLW(8, x86_64.AX)
+			p.MOVW(x86_64.AX, xPtr(x86_64.R8, 0))
+		case 4:
+			p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xPtr(x86_64.R8, 0))
+		case 8:
+			p.MOVQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RAX)
+			p.BSWAPQ(x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xPtr(x86_64.R8, 0))
+		}
+		p.ADDQ(in.iv, x86_64.RBX)
+	case dEnum:
+		g.emitCheckAvail(4)
+		p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVSLQ(x86_64.EAX, x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R8, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+	case dScalarPtr:
+		goSize := in.iv
+		if in.aux == 1 {
+			goSize = 8
+		}
+		align := goSize
+		lRetry := g.newLabel("spretry")
+		lHas := g.newLabel("sphas")
+		lRel := g.newLabel("sprel")
+		p.Link(lRetry)
+		g.emitCheckAvail(int32(in.iv))
+		g.emitCheckWriteCap(lRetry)
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RCX)
+		if align > 1 {
+			p.ADDQ(align-1, x86_64.RCX)
+			p.ANDQ(^(align - 1), x86_64.RCX)
+		}
+		p.LEAQ(xPtr(x86_64.RCX, int32(goSize)), x86_64.RDX)
+		p.CMPQ(xPtr(x86_64.R15, vm.DecOffSlabCap), x86_64.RDX)
+		p.JBE(lHas)
+		p.MOVQ(goSize, xPtr(x86_64.R15, vm.DecOffArg0))
+		p.MOVQ(align, xPtr(x86_64.R15, vm.DecOffArg1))
+		g.emitVMExit(vm.ExitFlushSlab, lRel)
+		p.Link(lRel)
+		g.emitLoadCtx()
+		p.JMP(lRetry)
+		p.Link(lHas)
+		p.MOVQ(x86_64.RDX, xPtr(x86_64.R15, vm.DecOffSlabPos))
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
+		p.ADDQ(x86_64.RCX, x86_64.RDI)
+		switch {
+		case in.iv == 1:
+			p.MOVB(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.AL)
+			p.MOVB(x86_64.AL, xPtr(x86_64.RDI, 0))
+		case in.iv == 2:
+			p.MOVW(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.AX)
+			p.ROLW(8, x86_64.AX)
+			p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
+		case in.iv == 4 && in.aux == 0:
+			p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+		case in.iv == 4 && in.aux == 1:
+			p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVSLQ(x86_64.EAX, x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+		case in.iv == 8:
+			p.MOVQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RAX)
+			p.BSWAPQ(x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+		}
+		p.ADDQ(in.iv, x86_64.RBX)
+		g.emitAppendPtrWrite(vm.SrcSlab, x86_64.ECX)
+	case dStr:
+		isBin := in.aux&1 != 0
+		isNoCopy := in.aux&2 != 0
+		lRetry := g.newLabel("dsretry")
+		lZero := g.newLabel("dszero")
+		lDone := g.newLabel("dsdone")
+		p.Link(lRetry)
+		g.emitCheckAvail(4)
+		g.emitCheckWriteCap(lRetry)
+		p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.ECX)
+		p.BSWAPL(x86_64.ECX)
+		p.MOVSLQ(x86_64.ECX, x86_64.RCX) // len
+		p.TESTQ(x86_64.RCX, x86_64.RCX)
+		p.JS(g.lOverErr)
+		p.LEAQ(xSib(x86_64.RBX, x86_64.RCX, 1, 4), x86_64.RAX)
+		p.CMPQ(x86_64.R13, x86_64.RAX)
+		p.JA(g.lEOF)
+		p.TESTQ(x86_64.RCX, x86_64.RCX)
+		p.JZ(lZero)
+
+		if isNoCopy {
+			p.LEAQ(xPtr(x86_64.RBX, 4), x86_64.RSI) // bufOff
+			p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 8))
+			if isBin {
+				p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 16))
+			}
+			p.MOVQ(x86_64.RAX, x86_64.RBX)
+			g.emitAppendPtrWrite(vm.SrcBuf, x86_64.ESI)
+			p.JMP(lDone)
+		} else {
+			lHas := g.newLabel("dshas")
+			lRel := g.newLabel("dsrel")
+			p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RSI)
+			p.LEAQ(xSib(x86_64.RSI, x86_64.RCX, 1, 0), x86_64.RDX)
+			p.CMPQ(xPtr(x86_64.R15, vm.DecOffSlabCap), x86_64.RDX)
+			p.JBE(lHas)
+			p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArg0))
+			p.MOVQ(int64(1), xPtr(x86_64.R15, vm.DecOffArg1))
+			g.emitVMExit(vm.ExitFlushSlab, lRel)
+			p.Link(lRel)
+			g.emitLoadCtx()
+			p.JMP(lRetry)
+
+			p.Link(lHas)
+			p.MOVQ(x86_64.RDX, xPtr(x86_64.R15, vm.DecOffSlabPos))
+			p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 8))
+			if isBin {
+				p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 16))
+			}
+			// Append ptr write before emitInlineCopy clobbers RSI/RDI/RCX!
+			g.emitAppendPtrWrite(vm.SrcSlab, x86_64.ESI)
+			p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
+			p.ADDQ(x86_64.RSI, x86_64.RDI) // dst = SlabPtr + slabOff
+			p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 4), x86_64.RSI) // src = BufPtr + IC + 4
+			p.LEAQ(xSib(x86_64.RBX, x86_64.RCX, 1, 4), x86_64.RBX) // advance IC
+			g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+			p.JMP(lDone)
+		}
+
+		p.Link(lZero)
+		p.ADDQ(int64(4), x86_64.RBX)
+		p.MOVQ(int64(0), xPtr(x86_64.R8, 8))
+		p.XORL(x86_64.ECX, x86_64.ECX)
+		if isBin {
+			p.MOVQ(int64(0), xPtr(x86_64.R8, 16))
+			g.emitAppendPtrWrite(vm.SrcZeroSlice, x86_64.ECX)
+		} else {
+			g.emitAppendPtrWrite(vm.SrcNil, x86_64.ECX)
+		}
+		p.Link(lDone)
+	case dPrimList:
+		wireSize := in.iv
+		goSize := wireSize
+		if in.aux == 1 {
+			goSize = 8
+		}
+		align := goSize
+		lRetry := g.newLabel("plretry")
+		lTagOk := g.newLabel("pltagok")
+		lZero := g.newLabel("plzero")
+		lHas := g.newLabel("plhas")
+		lRel := g.newLabel("plrel")
+		lLoop := g.newLabel("plloop")
+		lDone := g.newLabel("pldone")
+
+		p.Link(lRetry)
+		g.emitCheckAvail(5)
+		g.emitCheckWriteCap(lRetry)
+		p.MOVZBQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RAX)
+		p.CMPQ(int64(in.uv)&0xff, x86_64.RAX)
+		p.JE(lTagOk)
+		p.MOVQ(int64(in.uv)&0xff, xPtr(x86_64.R15, vm.DecOffArg0))
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffArg1))
+		p.JMP(g.lTypeErr)
+		p.Link(lTagOk)
+
+		p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 1), x86_64.ECX)
+		p.BSWAPL(x86_64.ECX)
+		p.MOVSLQ(x86_64.ECX, x86_64.RCX) // cnt
+		p.TESTQ(x86_64.RCX, x86_64.RCX)
+		p.JS(g.lOverErr)
+		p.JZ(lZero)
+
+		// Wire bytes = cnt * wireSize -> check IC + 5 + wireBytes <= BLEN.
+		p.MOVQ(x86_64.RCX, x86_64.RAX)
+		switch wireSize {
+		case 2:
+			p.SHLQ(1, x86_64.RAX)
+		case 4:
+			p.SHLQ(2, x86_64.RAX)
+		case 8:
+			p.SHLQ(3, x86_64.RAX)
+		}
+		p.LEAQ(xSib(x86_64.RBX, x86_64.RAX, 1, 5), x86_64.RDX)
+		p.CMPQ(x86_64.R13, x86_64.RDX)
+		p.JA(g.lEOF)
+
+		// Go bytes = cnt * goSize -> check slab capacity.
+		p.MOVQ(x86_64.RCX, x86_64.RAX)
+		switch goSize {
+		case 2:
+			p.SHLQ(1, x86_64.RAX)
+		case 4:
+			p.SHLQ(2, x86_64.RAX)
+		case 8:
+			p.SHLQ(3, x86_64.RAX)
+		}
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RSI)
+		if align > 1 {
+			p.ADDQ(align-1, x86_64.RSI)
+			p.ANDQ(^(align - 1), x86_64.RSI)
+		}
+		p.LEAQ(xSib(x86_64.RSI, x86_64.RAX, 1, 0), x86_64.RDX)
+		p.CMPQ(xPtr(x86_64.R15, vm.DecOffSlabCap), x86_64.RDX)
+		p.JBE(lHas)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffArg0))
+		p.MOVQ(align, xPtr(x86_64.R15, vm.DecOffArg1))
+		g.emitVMExit(vm.ExitFlushSlab, lRel)
+		p.Link(lRel)
+		g.emitLoadCtx()
+		p.JMP(lRetry)
+
+		p.Link(lHas)
+		p.MOVQ(x86_64.RDX, xPtr(x86_64.R15, vm.DecOffSlabPos))
+		p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 8))
+		p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 16))
+		g.emitAppendPtrWrite(vm.SrcSlab, x86_64.ESI)
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
+		p.ADDQ(x86_64.RSI, x86_64.RDI)                          // dst
+		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 5), x86_64.RSI) // src
+		p.MOVQ(x86_64.RCX, x86_64.RAX)
+		switch wireSize {
+		case 2:
+			p.SHLQ(1, x86_64.RAX)
+		case 4:
+			p.SHLQ(2, x86_64.RAX)
+		case 8:
+			p.SHLQ(3, x86_64.RAX)
+		}
+		p.LEAQ(xSib(x86_64.RBX, x86_64.RAX, 1, 5), x86_64.RBX) // advance IC
+		if wireSize == 1 {
+			g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+		} else {
+			p.Link(lLoop)
+			switch {
+			case wireSize == 2:
+				p.MOVW(xPtr(x86_64.RSI, 0), x86_64.AX)
+				p.ROLW(8, x86_64.AX)
+				p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(2), x86_64.RSI)
+				p.ADDQ(int64(2), x86_64.RDI)
+			case wireSize == 4 && in.aux == 0:
+				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+				p.BSWAPL(x86_64.EAX)
+				p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(4), x86_64.RSI)
+				p.ADDQ(int64(4), x86_64.RDI)
+			case wireSize == 4 && in.aux == 1:
+				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+				p.BSWAPL(x86_64.EAX)
+				p.MOVSLQ(x86_64.EAX, x86_64.RAX)
+				p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(4), x86_64.RSI)
+				p.ADDQ(int64(8), x86_64.RDI)
+			case wireSize == 8:
+				p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
+				p.BSWAPQ(x86_64.RAX)
+				p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+				p.ADDQ(int64(8), x86_64.RSI)
+				p.ADDQ(int64(8), x86_64.RDI)
+			}
+			p.SUBQ(int64(1), x86_64.RCX)
+			p.JNZ(lLoop)
+		}
+		p.JMP(lDone)
+
+		p.Link(lZero)
+		p.ADDQ(int64(5), x86_64.RBX)
+		p.MOVQ(int64(0), xPtr(x86_64.R8, 8))
+		p.MOVQ(int64(0), xPtr(x86_64.R8, 16))
+		p.XORL(x86_64.ECX, x86_64.ECX)
+		g.emitAppendPtrWrite(vm.SrcZeroSlice, x86_64.ECX)
+		p.Link(lDone)
+	case dSeek:
+		if fitsInt32(in.iv) {
+			p.ADDQ(in.iv, x86_64.R8)
+		} else {
+			p.MOVQ(in.iv, x86_64.RAX)
+			p.ADDQ(x86_64.RAX, x86_64.R8)
+		}
+		p.MOVQ(uint64(in.iv)<<32, x86_64.RAX)
+		p.ADDQ(x86_64.RAX, x86_64.R9)
+	case dPush:
+		lRetry := g.newLabel("dpretry")
+		lOk := g.newLabel("dpok")
+		lRel := g.newLabel("dprel")
+		p.Link(lRetry)
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffST), x86_64.RAX)
+		p.CMPQ(xPtr(x86_64.R15, vm.DecOffStackCap), x86_64.RAX)
+		p.JB(lOk)
+		g.emitVMExit(vm.ExitGrowStack, lRel)
+		p.Link(lRel)
+		g.emitLoadCtx()
+		p.JMP(lRetry)
+		p.Link(lOk)
+		p.LEAQ(xSib(x86_64.RAX, x86_64.RAX, 2, 0), x86_64.RDX)
+		p.SHLQ(3, x86_64.RDX)
+		g.emitLoadDecStackBase(x86_64.RCX)
+		p.ADDQ(x86_64.RDX, x86_64.RCX)
+		p.MOVQ(x86_64.R8, xPtr(x86_64.RCX, vm.DecFrameWP))
+		p.MOVQ(x86_64.R9, xPtr(x86_64.RCX, vm.DecFrameObjIdx))
+		p.MOVQ(int64(0), xPtr(x86_64.RCX, vm.DecFrameCounter))
+		p.ADDQ(int64(1), x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffST))
+	case dPop:
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffST), x86_64.RAX)
+		p.SUBQ(int64(1), x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffST))
+		p.LEAQ(xSib(x86_64.RAX, x86_64.RAX, 2, 0), x86_64.RDX)
+		p.SHLQ(3, x86_64.RDX)
+		g.emitLoadDecStackBase(x86_64.RCX)
+		p.ADDQ(x86_64.RDX, x86_64.RCX)
+		p.MOVQ(xPtr(x86_64.RCX, vm.DecFrameWP), x86_64.R8)
+		p.MOVQ(xPtr(x86_64.RCX, vm.DecFrameObjIdx), x86_64.R9)
+	case dDerefAlloc:
+		lRes := g.newLabel("dares")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		g.emitVMExit(vm.ExitDerefAlloc, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dAllocSlice:
+		lTagOk := g.newLabel("astagok")
+		lRes := g.newLabel("asres")
+		g.emitCheckAvail(5)
+		p.MOVZBQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RAX)
+		p.CMPQ(int64(in.uv)&0xff, x86_64.RAX)
+		p.JE(lTagOk)
+		p.MOVQ(int64(in.uv)&0xff, xPtr(x86_64.R15, vm.DecOffArg0))
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffArg1))
+		p.JMP(g.lTypeErr)
+		p.Link(lTagOk)
+		p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 1), x86_64.ECX)
+		p.BSWAPL(x86_64.ECX)
+		p.MOVSLQ(x86_64.ECX, x86_64.RCX)
+		p.TESTQ(x86_64.RCX, x86_64.RCX)
+		p.JS(g.lOverErr)
+		p.ADDQ(int64(5), x86_64.RBX)
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArg1))
+		g.emitVMExit(vm.ExitAllocSlice, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dListIfZero:
+		g.emitTopFrameAddr()
+		p.CMPQ(int64(0), xPtr(x86_64.RDX, vm.DecFrameCounter))
+		p.JE(g.lbl[in.to])
+	case dListNext:
+		lDone := g.newLabel("dlndone")
+		lRes := g.newLabel("dlnres")
+		g.emitTopFrameAddr()
+		p.MOVQ(xPtr(x86_64.RDX, vm.DecFrameCounter), x86_64.RCX)
+		p.SUBQ(int64(1), x86_64.RCX)
+		p.JZ(lDone)
+		p.MOVQ(x86_64.RCX, xPtr(x86_64.RDX, vm.DecFrameCounter))
+		p.ADDQ(in.iv, x86_64.R8)
+		p.MOVQ(uint64(in.iv)<<32, x86_64.RAX)
+		p.ADDQ(x86_64.RAX, x86_64.R9)
+		p.SUBQ(int64(1), xPtr(x86_64.R15, vm.DecOffLoopBudget))
+		p.JNZ(g.lbl[in.to])
+		g.emitVMExit(vm.ExitYield, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+		p.JMP(g.lbl[in.to])
+		p.Link(lDone)
+	case dStructReadHdr:
+		g.emitCheckAvail(1)
+		p.MOVZBQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.R10)
+		p.ADDQ(int64(1), x86_64.RBX)
+		p.TESTQ(x86_64.R10, x86_64.R10)
+		p.JZ(g.lbl[in.to])
+		g.emitCheckAvail(2)
+		p.MOVZWQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.R11)
+		p.ROLW(8, x86_64.R11w)
+		p.ADDQ(int64(2), x86_64.RBX)
+	case dDenseSwitch:
+		lDef := g.newLabel("dswdef")
+		tabRef := g.newLabel("dswtab")
+		tgts := make([]*x86_64.Label, len(in.sw))
+		for i, t := range in.sw {
+			if t < 0 {
+				tgts[i] = lDef
+			} else {
+				tgts[i] = g.lbl[t]
+			}
+		}
+		g.tabs = append(g.tabs, x64SwitchTab{ref: tabRef, tgts: tgts})
+		p.MOVQ(x86_64.R11, x86_64.RAX)
+		if in.uv != 0 {
+			p.SUBQ(int64(in.uv), x86_64.RAX)
+		}
+		p.CMPQ(int64(len(in.sw)), x86_64.RAX)
+		p.JAE(lDef)
+		p.LEAQ(x86_64.Ref(tabRef), x86_64.RDX)
+		p.MOVSLQ(xSib(x86_64.RDX, x86_64.RAX, 4, 0), x86_64.RCX)
+		p.ADDQ(x86_64.RCX, x86_64.RDX)
+		p.JMPQ(x86_64.RDX)
+		p.Link(lDef)
+	case dSparseSwitch:
+		n := len(in.sw) / 2
+		ids := in.sw[:n]
+		tgts := in.sw[n:]
+		lDef := g.newLabel("spdef")
+		g.emitBinarySearch(ids, tgts, lDef)
+		p.Link(lDef)
+	case dCheckTag:
+		p.CMPQ(int64(in.uv)&0xff, x86_64.R10)
+		p.JNE(g.lbl[in.to])
+	case dSkipField:
+		lRes := g.newLabel("skfres")
+		g.emitVMExit(vm.ExitSkipField, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dSkipStruct:
+		lRes := g.newLabel("sksres")
+		g.emitVMExit(vm.ExitSkipStruct, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dInitDefault:
+		lRes := g.newLabel("idres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		g.emitVMExit(vm.ExitInitDefault, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dReqInlineInit:
+		g.emitTopFrameAddr()
+		p.MOVQ(in.iv, x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.RDX, vm.DecFrameCounter))
+	case dReqInlineMark:
+		g.emitTopFrameAddr()
+		p.MOVQ(^(uint64(1) << uint(in.iv)), x86_64.RAX)
+		p.ANDQ(x86_64.RAX, xPtr(x86_64.RDX, vm.DecFrameCounter))
+	case dReqInlineCheck:
+		lOk := g.newLabel("rqok")
+		g.emitTopFrameAddr()
+		p.MOVQ(xPtr(x86_64.RDX, vm.DecFrameCounter), x86_64.RAX)
+		p.TESTQ(x86_64.RAX, x86_64.RAX)
+		p.JZ(lOk)
+		p.MOVQ(int64(in.uv), xPtr(x86_64.R15, vm.DecOffArg0))
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffArg1))
+		p.MOVQ(int64(vm.ErrMissingRequired), xPtr(x86_64.R15, vm.DecOffErrCode))
+		p.JMP(g.lErrOut)
+		p.Link(lOk)
+	case dReqMultiInit:
+		lRes := g.newLabel("rmires")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		g.emitVMExit(vm.ExitReqBitmapInit, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dReqMultiMark:
+		lRes := g.newLabel("rmmres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		g.emitVMExit(vm.ExitReqBitmapMark, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dReqMultiCheck:
+		lRes := g.newLabel("rmcres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		g.emitVMExit(vm.ExitReqBitmapChk, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dDecodeMap:
+		lRes := g.newLabel("dmres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		g.emitVMExit(vm.ExitDecodeMap, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	case dDecodeDefer:
+		lRes := g.newLabel("ddres")
+		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+		g.emitVMExit(vm.ExitDecodeDefer, lRes)
+		p.Link(lRes)
+		g.emitLoadCtx()
+	}
+}
+
+func (g *decGenX64) emitBinarySearch(ids, tgts []int, lDef *x86_64.Label) {
+	p := g.p
+	if len(ids) <= 4 {
+		for i, id := range ids {
+			p.CMPQ(int64(id), x86_64.R11)
+			p.JE(g.lbl[tgts[i]])
+		}
+		p.JMP(lDef)
+		return
+	}
+	mid := len(ids) / 2
+	lRight := g.newLabel("spright")
+	p.CMPQ(int64(ids[mid]), x86_64.R11)
+	p.JE(g.lbl[tgts[mid]])
+	p.JA(lRight)
+	g.emitBinarySearch(ids[:mid], tgts[:mid], lDef)
+	p.Link(lRight)
+	g.emitBinarySearch(ids[mid+1:], tgts[mid+1:], lDef)
+}

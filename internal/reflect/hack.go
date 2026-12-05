@@ -29,7 +29,7 @@ var hackErrMsg string
 func init() {
 	err := testhack()
 	if err != nil {
-		hackErrMsg = fmt.Sprintf("[BUG] Please upgrade frgual to latest version.\n"+
+		hackErrMsg = fmt.Sprintf("[BUG] Please upgrade frugal to latest version.\n"+
 			"If the issue still exists kindly report to author.\n"+
 			"Err: %s/%s %s", runtime.Version(), runtime.GOARCH, err)
 	}
@@ -44,22 +44,15 @@ func panicIfHackErr() {
 // this func should be called once to test compatibility with Go runtime
 func testhack() error {
 	{ // mapIter
-		m := map[int]string{7: "hello"}
+		m := map[int]string{7: "hello", 8: "world"}
 		rv := reflect.ValueOf(m)
 		it := newMapIter(rv)
-		kp, vp := it.Next()
-		if *(*int)(kp) != 7 || *(*string)(vp) != "hello" {
-			return errors.New("compatibility issue found: mapIter")
+		seen := map[int]string{}
+		for kp, vp := it.Next(); kp != nil; kp, vp = it.Next() {
+			seen[*(*int)(kp)] = *(*string)(vp)
 		}
-	}
-
-	{ // maplen
-		m := map[int]string{}
-		m[8] = "world"
-		m[9] = "!"
-		m[10] = "?"
-		if maplen(rvUnsafePointer(reflect.ValueOf(m))) != 3 {
-			return errors.New("compatibility issue found: maplen")
+		if len(seen) != 2 || seen[7] != "hello" || seen[8] != "world" {
+			return errors.New("compatibility issue found: mapIter")
 		}
 	}
 
@@ -104,11 +97,11 @@ func testhack() error {
 		f := iFoo(&dog{"test"}) // init itab with iFoo
 		f1 := f                 // copy itab to f1
 
-		//  change f1 data pointer to d
+		// change f1 data pointer to d
 		d := &dog{sound: "woof"}
 		updateIface(unsafe.Pointer(&f1), unsafe.Pointer(d))
 
-		//  f1 calls d.Foo()
+		// f1 calls d.Foo()
 		if f1.Foo() != d.sound {
 			return fmt.Errorf("compatibility issue found: updateIface %s <> %s", f1.Foo(), d.sound)
 		}
@@ -132,49 +125,33 @@ func (d *dog) Foo() string { return d.sound }
 
 // ↑↑↑ for testing updateIface
 
-type hitter struct {
-	// k and v is always the 1st two fields of hitter
-	// it will not be changed easily even though in the future
-	k unsafe.Pointer
-	v unsafe.Pointer
-}
-
-// see hack_go1.17.go, hack_go1.18.go
-// type hackMapIter struct { ... }
-
-// mapIter wraps reflect.MapIter for faster unsafe Next()
+// mapIter wraps standard reflect.MapIter with zero go:linkname (SwissMap-native).
 type mapIter struct {
-	reflect.MapIter
+	it reflect.MapIter
+	kv reflect.Value
+	vv reflect.Value
+	kp unsafe.Pointer
+	vp unsafe.Pointer
 }
 
-// newMapIter creates reflect.MapIter for reflect.Value.
-// for go1.17, go1.18, rv.MapRange() will cause one more allocation
-// for >=go1.19, can use rv.MapRange() directly.
-// see: https://github.com/golang/go/commit/c5edd5f616b4ee4bbaefdb1579c6078e7ed7e84e
-// TODO: remove this func, and use mapIter{rv.MapRange()} when >=go1.19
 func newMapIter(rv reflect.Value) mapIter {
-	ret := mapIter{}
-	(*hackMapIter)(unsafe.Pointer(&ret.MapIter)).m = rv
+	var ret mapIter
+	ret.it.Reset(rv)
+	rt := rv.Type()
+	ret.kv = reflect.New(rt.Key()).Elem()
+	ret.vv = reflect.New(rt.Elem()).Elem()
+	ret.kp = unsafe.Pointer(ret.kv.UnsafeAddr())
+	ret.vp = unsafe.Pointer(ret.vv.UnsafeAddr())
 	return ret
 }
 
 func (m *mapIter) Next() (unsafe.Pointer, unsafe.Pointer) {
-	p := (*hackMapIter)(unsafe.Pointer(&m.MapIter))
-	if p.initialized() {
-		return p.Next()
+	if !m.it.Next() {
+		return nil, nil
 	}
-	// use reflect.Next to initialize hitter
-	// then we no need to bind mapiterinit
-	m.MapIter.Next()
-	return p.hitter.k, p.hitter.v
-}
-
-func maplen(p unsafe.Pointer) int {
-	// XXX: race detector not working with this func
-	type hmap struct {
-		count int // count is the 1st field
-	}
-	return (*hmap)(p).count
+	m.kv.SetIterKey(&m.it)
+	m.vv.SetIterValue(&m.it)
+	return m.kp, m.vp
 }
 
 type rvtype struct { // reflect.Value
@@ -205,8 +182,7 @@ func updateIface(p, data unsafe.Pointer) {
 }
 
 // rvTypePtr returns the abi.Type pointer of the given reflect.Value.
-// It used by createOrGetStructDesc for mapping a struct type to *StructDesc,
-// and also used when Malloc
+// It used by createOrGetStructDesc for mapping a struct type to *StructDesc.
 func rvTypePtr(rv reflect.Value) uintptr {
 	return (*rvtype)(unsafe.Pointer(&rv)).abiType
 }
@@ -239,10 +215,3 @@ type sliceHeader struct {
 func (h *sliceHeader) UnsafePointer() unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(h))
 }
-
-//go:linkname mallocgc runtime.mallocgc
-func mallocgc(size uintptr, typ unsafe.Pointer, needzero bool) unsafe.Pointer
-
-//go:noescape
-//go:linkname mapiternext runtime.mapiternext
-func mapiternext(it unsafe.Pointer)

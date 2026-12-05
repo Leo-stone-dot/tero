@@ -65,18 +65,21 @@ func measureInt64(vt reflect.Type) int {
 }
 
 func measureStruct(vt reflect.Type) int {
-	var fs int
-	var rs int
-
-	/* measure each field, plus the 3-byte field header */
-	for i := 0; i < vt.NumField(); i++ {
-		if fs = GetSize(vt.Field(i).Type); fs > 0 {
-			rs += fs + 3
-		} else {
+	fvs, err := ResolveFields(vt)
+	if err != nil {
+		return -1
+	}
+	rs := 0
+	for _, fv := range fvs {
+		if fv.Spec == Optional && fv.Default.IsValid() {
 			return -1
 		}
+		fs := GetSize(fv.Type.S)
+		if fs <= 0 {
+			return -1
+		}
+		rs += fs + 3
 	}
-
 	/* all fields have fixed size, plus the STOP field */
 	return rs + 1
 }

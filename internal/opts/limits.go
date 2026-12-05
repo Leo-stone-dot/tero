@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	_DefaultMaxInlineDepth  = 2     // cutoff at 2 levels of inlining
+	_DefaultMaxInlineDepth  = 3     // cutoff at 3 levels of struct inlining
 	_DefaultMaxInlineILSize = 50000 // cutoff at 50k of IL instructions
 )
 

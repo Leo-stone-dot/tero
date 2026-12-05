@@ -90,24 +90,36 @@ func newStructDescAndPrefetch(t reflect.Type) (*structDesc, error) {
 	return sd, nil
 }
 
-func prefetchSubStructDesc(d *structDesc) error {
-	for i := range d.fields {
-		var t *tType
-		f := d.fields[i]
-		if f.Type.T == tSTRUCT {
-			t = f.Type
-		} else if f.Type.T == tMAP && f.Type.V.T == tSTRUCT {
-			t = f.Type.V
-		} else if f.Type.T == tLIST && f.Type.V.T == tSTRUCT {
-			t = f.Type.V
-		} else {
-			continue
+func prefetchTypeStructDesc(t *tType) error {
+	if t == nil {
+		return nil
+	}
+	switch t.T {
+	case tSTRUCT:
+		if t.Sd != nil {
+			return nil
 		}
 		sd, err := newStructDescAndPrefetch(t.RT)
 		if err != nil {
 			return err
 		}
 		t.Sd = sd
+	case tMAP:
+		if err := prefetchTypeStructDesc(t.K); err != nil {
+			return err
+		}
+		return prefetchTypeStructDesc(t.V)
+	case tLIST, tSET:
+		return prefetchTypeStructDesc(t.V)
+	}
+	return nil
+}
+
+func prefetchSubStructDesc(d *structDesc) error {
+	for i := range d.fields {
+		if err := prefetchTypeStructDesc(d.fields[i].Type); err != nil {
+			return err
+		}
 	}
 	return nil
 }

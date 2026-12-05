@@ -16,11 +16,7 @@
 
 package reflect
 
-import (
-	"runtime"
-	"sync"
-	"unsafe"
-)
+import "sync"
 
 type unknownFieldIdx struct {
 	off int
@@ -47,19 +43,12 @@ func (p *unknownFields) Size() int {
 }
 
 func (p *unknownFields) Copy(b []byte) []byte {
-	sz := p.Size()
-	data := mallocgc(uintptr(sz), nil, false) //  without zeroing
-	ret := []byte{}
-	h := (*sliceHeader)(unsafe.Pointer(&ret))
-	h.Data = uintptr(data)
-	h.Len = sz
-	h.Cap = sz
+	ret := make([]byte, p.Size())
 	off := 0
 	for _, x := range p.offs {
 		copy(ret[off:], b[x.off:x.off+x.sz])
 		off += x.sz
 	}
-	runtime.KeepAlive(data)
 	return ret
 }
 

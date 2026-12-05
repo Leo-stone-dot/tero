@@ -94,9 +94,10 @@ func (e *tEncoder) encodeContainerType(t *tType, b []byte, p unsafe.Pointer) (in
 			b[5], b[4], b[3], b[2] = 0, 0, 0, 0
 			return mapHeaderLen, nil
 		}
-		binary.BigEndian.PutUint32(b[2:], uint32(maplen(*(*unsafe.Pointer)(p))))
+		mrv := rvWithPtr(t.RV, p)
+		binary.BigEndian.PutUint32(b[2:], uint32(mrv.Len()))
 		i := mapHeaderLen
-		it := newMapIter(rvWithPtr(t.RV, p))
+		it := newMapIter(mrv)
 		for kp, vp := it.Next(); kp != nil; kp, vp = it.Next() {
 			// Key
 			// SimpleType or tSTRUCT

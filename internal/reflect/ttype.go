@@ -160,7 +160,7 @@ func newTType(x *defs.Type) *tType {
 	t.T = ttype(x.Tag())
 	t.WT = t.T
 	t.Tag = x.T
-	if t.Tag == defs.T_enum {
+	if t.Tag == defs.T_enum || (t.Tag == defs.T_pointer && x.V != nil && x.V.T == defs.T_enum) {
 		t.T = tENUM
 	}
 	t.RT = x.S
@@ -271,7 +271,8 @@ func (t *tType) encodedMapSize(p unsafe.Pointer) (int, error) {
 
 	kt, doneK := t.K, false
 	vt, doneV := t.V, false
-	l := maplen(*(*unsafe.Pointer)(p))
+	mrv := rvWithPtr(t.RV, p)
+	l := mrv.Len()
 	if l == 0 {
 		return mapHeaderLen, nil // 0-len map
 	}
@@ -290,7 +291,7 @@ func (t *tType) encodedMapSize(p unsafe.Pointer) (int, error) {
 
 	// we already skipped primitive types.
 	// need to handle tSTRING, tMAP, tLIST, tSET or tSTRUCT
-	it := newMapIter(rvWithPtr(t.RV, p))
+	it := newMapIter(mrv)
 	for kp, vp := it.Next(); kp != nil; kp, vp = it.Next() {
 		// Key
 		// tSTRING, tSTRUCT

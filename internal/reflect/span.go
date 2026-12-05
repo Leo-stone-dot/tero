@@ -24,15 +24,17 @@ import "unsafe"
 const defaultDecoderMemSize = 2048
 
 type span struct {
-	p int
-	b unsafe.Pointer
-	n int
+	p   int
+	buf []byte
+	b   unsafe.Pointer
+	n   int
 }
 
 func (s *span) init() {
 	sz := defaultDecoderMemSize
 	s.p = 0
-	s.b = mallocgc(uintptr(sz), nil, false)
+	s.buf = make([]byte, sz)
+	s.b = unsafe.Pointer(unsafe.SliceData(s.buf))
 	s.n = sz
 }
 
@@ -44,7 +46,8 @@ func (s *span) Malloc(n, align int) unsafe.Pointer {
 			sz = n + mask
 		}
 		s.p = 0
-		s.b = mallocgc(uintptr(sz), nil, false)
+		s.buf = make([]byte, sz)
+		s.b = unsafe.Pointer(unsafe.SliceData(s.buf))
 		s.n = sz
 	}
 	ret := unsafe.Add(s.b, s.p) // b[p:]
