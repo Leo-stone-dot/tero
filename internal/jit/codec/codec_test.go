@@ -383,3 +383,198 @@ func TestLeafJIT_Cycle2FastMapsAndSlices(t *testing.T) {
 	_, err = EncodeObject(dupBuf, nil, dup)
 	require.Error(t, err)
 }
+
+type testEnum2 int64
+
+type testFastPtrEnumMaps struct {
+	I64Ptr   map[int64]*testSub                `frugal:"1,default,map<i64:testSub>"`
+	I32Ptr   map[int32]*testSub                `frugal:"2,default,map<i32:testSub>"`
+	StrPtr   map[string]*testSub               `frugal:"3,default,map<string:testSub>"`
+	EnumPtr  map[testEnum]*testSub             `frugal:"4,default,map<testEnum:testSub>"`
+	Nested   map[testEnum]map[testEnum2]*testSub `frugal:"5,default,map<testEnum:map<testEnum2:testSub>>"`
+	I64Enum  map[int64]testEnum                `frugal:"6,default,map<i64:testEnum>"`
+	EnumStr  map[testEnum]string               `frugal:"7,default,map<testEnum:string>"`
+	I64I16   map[int64]int16                   `frugal:"8,default,map<i64:i16>"`
+	StrEnum  map[string]testEnum               `frugal:"9,default,map<string:testEnum>"`
+	I32Enum  map[int32]testEnum                `frugal:"10,default,map<i32:testEnum>"`
+	EnumEnum map[testEnum]testEnum2            `frugal:"11,default,map<testEnum:testEnum2>"`
+	EnumI16  map[testEnum]int16                `frugal:"12,default,map<testEnum:i16>"`
+}
+
+func TestFastPtrAndEnumMaps(t *testing.T) {
+	src := &testFastPtrEnumMaps{
+		I64Ptr: map[int64]*testSub{
+			-100: {Name: "neg", Val: -1},
+			42:   {Name: "pos", Val: 42},
+		},
+		I32Ptr: map[int32]*testSub{
+			-7: {Name: "i32a", Val: 7},
+			9:  {Name: "i32b", Val: 9},
+		},
+		StrPtr: map[string]*testSub{
+			"alpha": {Name: "a", Val: 1},
+			"beta":  {Name: "b", Val: 2},
+		},
+		EnumPtr: map[testEnum]*testSub{
+			-5:  {Name: "eneg", Val: -5},
+			100: {Name: "epos", Val: 100},
+		},
+		Nested: map[testEnum]map[testEnum2]*testSub{
+			-1: {
+				-2: {Name: "deep1", Val: 11},
+				3:  {Name: "deep2", Val: 22},
+			},
+			10: {},
+		},
+		I64Enum:  map[int64]testEnum{1: -3, 2: 99},
+		EnumStr:  map[testEnum]string{-10: "minus", 20: "plus"},
+		I64I16:   map[int64]int16{1: -32000, 2: 32000},
+		StrEnum:  map[string]testEnum{"neg": -42, "pos": 77},
+		I32Enum:  map[int32]testEnum{-1: -99, 5: 55},
+		EnumEnum: map[testEnum]testEnum2{-3: -4, 5: 6},
+		EnumI16:  map[testEnum]int16{-8: -123, 8: 456},
+	}
+
+	sz := EncodedSize(src)
+	buf := make([]byte, sz)
+	n, err := EncodeObject(buf, nil, src)
+	require.NoError(t, err)
+	require.Equal(t, sz, n)
+
+	var dst testFastPtrEnumMaps
+	dn, err := DecodeObject(buf, &dst)
+	require.NoError(t, err)
+	require.Equal(t, sz, dn)
+	require.Equal(t, src, &dst)
+
+	// Empty and single-entry (cnt == 1) maps.
+	one := &testFastPtrEnumMaps{
+		I64Ptr:  map[int64]*testSub{1: {Name: "only", Val: 1}},
+		I32Ptr:  map[int32]*testSub{},
+		StrPtr:  map[string]*testSub{"k": {Name: "v", Val: 3}},
+		EnumPtr: map[testEnum]*testSub{-1: {Name: "e", Val: -1}},
+		Nested:  map[testEnum]map[testEnum2]*testSub{1: {2: {Name: "n", Val: 2}}},
+		I64Enum: map[int64]testEnum{},
+		EnumStr: map[testEnum]string{},
+		I64I16:  map[int64]int16{},
+		StrEnum: map[string]testEnum{},
+		I32Enum: map[int32]testEnum{},
+		EnumEnum: map[testEnum]testEnum2{},
+		EnumI16:  map[testEnum]int16{},
+	}
+	sz1 := EncodedSize(one)
+	buf1 := make([]byte, sz1)
+	n1, err := EncodeObject(buf1, nil, one)
+	require.NoError(t, err)
+	require.Equal(t, sz1, n1)
+	var dst1 testFastPtrEnumMaps
+	dn1, err := DecodeObject(buf1, &dst1)
+	require.NoError(t, err)
+	require.Equal(t, sz1, dn1)
+	require.Equal(t, one, &dst1)
+
+	// Nil pointer value inside map encodes as empty struct (tSTOP).
+	withNil := &testFastPtrEnumMaps{
+		I64Ptr: map[int64]*testSub{7: nil},
+	}
+	szn := EncodedSize(withNil)
+	bufn := make([]byte, szn)
+	nn, err := EncodeObject(bufn, nil, withNil)
+	require.NoError(t, err)
+	require.Equal(t, szn, nn)
+	var dstn testFastPtrEnumMaps
+	_, err = DecodeObject(bufn, &dstn)
+	require.NoError(t, err)
+	require.NotNil(t, dstn.I64Ptr[7])
+	require.Equal(t, &testSub{}, dstn.I64Ptr[7])
+
+	// GC stress across repeated decodes.
+	results := make([]testFastPtrEnumMaps, 0, 200)
+	for i := 0; i < 200; i++ {
+		var out testFastPtrEnumMaps
+		_, err := DecodeObject(buf, &out)
+		require.NoError(t, err)
+		results = append(results, out)
+		if i%25 == 0 {
+			runtime.GC()
+		}
+	}
+	runtime.GC()
+	for i := range results {
+		require.Equal(t, src, &results[i])
+	}
+}
+
+type testFallthroughStruct struct {
+	A int64   `frugal:"1,optional,i64"`
+	B *string `frugal:"2,optional,string"`
+	C int32   `frugal:"3,optional,i32"`
+	D string  `frugal:"4,optional,string"`
+}
+
+func TestSpeculativeFallthroughDecode(t *testing.T) {
+	// 1. Out-of-order fields: 4, 1, 3, STOP (field 2 missing).
+	var buf []byte
+	buf = thrift.Binary.AppendFieldBegin(buf, thrift.STRING, 4)
+	buf = thrift.Binary.AppendString(buf, "four")
+	buf = thrift.Binary.AppendFieldBegin(buf, thrift.I64, 1)
+	buf = thrift.Binary.AppendI64(buf, 111)
+	buf = thrift.Binary.AppendFieldBegin(buf, thrift.I32, 3)
+	buf = thrift.Binary.AppendI32(buf, 33)
+	buf = thrift.Binary.AppendFieldStop(buf)
+
+	var out testFallthroughStruct
+	n, err := DecodeObject(buf, &out)
+	require.NoError(t, err)
+	require.Equal(t, len(buf), n)
+	require.Equal(t, int64(111), out.A)
+	require.Nil(t, out.B)
+	require.Equal(t, int32(33), out.C)
+	require.Equal(t, "four", out.D)
+
+	// 2. Unknown field (id=99) + type mismatch on field 2 (i32 instead of string) + valid fields 1, 4.
+	var buf2 []byte
+	buf2 = thrift.Binary.AppendFieldBegin(buf2, thrift.I64, 1)
+	buf2 = thrift.Binary.AppendI64(buf2, 777)
+	buf2 = thrift.Binary.AppendFieldBegin(buf2, thrift.STRING, 99)
+	buf2 = thrift.Binary.AppendString(buf2, "skip-me")
+	buf2 = thrift.Binary.AppendFieldBegin(buf2, thrift.I32, 2)
+	buf2 = thrift.Binary.AppendI32(buf2, 999)
+	buf2 = thrift.Binary.AppendFieldBegin(buf2, thrift.STRING, 4)
+	buf2 = thrift.Binary.AppendString(buf2, "ok")
+	buf2 = thrift.Binary.AppendFieldStop(buf2)
+
+	var out2 testFallthroughStruct
+	n2, err := DecodeObject(buf2, &out2)
+	require.NoError(t, err)
+	require.Equal(t, len(buf2), n2)
+	require.Equal(t, int64(777), out2.A)
+	require.Nil(t, out2.B)
+	require.Equal(t, int32(0), out2.C)
+	require.Equal(t, "ok", out2.D)
+
+	// 3. Truncated buffer (missing STOP byte) must return EOF error.
+	var out3 testFallthroughStruct
+	_, err = DecodeObject(buf[:len(buf)-1], &out3)
+	require.Error(t, err)
+
+	// 4. Optional *string strSlab decode + GC stress.
+	sVal := "hello-str-slab"
+	in4 := &testFallthroughStruct{A: 1, B: &sVal, C: 3, D: "end"}
+	b4 := make([]byte, EncodedSize(in4))
+	_, err = EncodeObject(b4, nil, in4)
+	require.NoError(t, err)
+	var strs []*string
+	for i := 0; i < 150; i++ {
+		var o testFallthroughStruct
+		_, err := DecodeObject(b4, &o)
+		require.NoError(t, err)
+		require.NotNil(t, o.B)
+		require.Equal(t, sVal, *o.B)
+		strs = append(strs, o.B)
+	}
+	runtime.GC()
+	for _, sp := range strs {
+		require.Equal(t, sVal, *sp)
+	}
+}

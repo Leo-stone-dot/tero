@@ -347,6 +347,11 @@ var zeroByte byte
 // --- SwissMap-Native Map Measure & Encode (zero go:linkname) ---
 
 func measureMap(md *mapDesc, mapPtr unsafe.Pointer) (int, error) {
+	return measureMapRaw(md, *(*unsafe.Pointer)(mapPtr))
+}
+
+func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
+	mapPtr := unsafe.Pointer(&rawMap)
 	// Fast monomorphic paths (zero reflection, native SwissMap).
 	switch md.fast {
 	case mapFastStrStr:
@@ -358,7 +363,11 @@ func measureMap(md *mapDesc, mapPtr unsafe.Pointer) (int, error) {
 		return sz, nil
 	case mapFastStrI64:
 		m := *(*map[string]int64)(mapPtr)
-		sz := 6 + len(m)*8
+		vSize := 8
+		if md.vIsEnum {
+			vSize = 4
+		}
+		sz := 6 + len(m)*vSize
 		for k := range m {
 			sz += 4 + len(k)
 		}
@@ -393,17 +402,39 @@ func measureMap(md *mapDesc, mapPtr unsafe.Pointer) (int, error) {
 		return sz, nil
 	case mapFastI64Str:
 		m := *(*map[int64]string)(mapPtr)
-		sz := 6 + len(m)*8
+		kSize := 8
+		if md.kIsEnum {
+			kSize = 4
+		}
+		sz := 6 + len(m)*kSize
 		for _, v := range m {
 			sz += 4 + len(v)
 		}
 		return sz, nil
 	case mapFastI64I64:
 		m := *(*map[int64]int64)(mapPtr)
-		return 6 + len(m)*16, nil
+		pairSize := 16
+		if md.kIsEnum {
+			pairSize -= 4
+		}
+		if md.vIsEnum {
+			pairSize -= 4
+		}
+		return 6 + len(m)*pairSize, nil
 	case mapFastI64I32:
 		m := *(*map[int64]int32)(mapPtr)
-		return 6 + len(m)*12, nil
+		pairSize := 12
+		if md.kIsEnum {
+			pairSize = 8
+		}
+		return 6 + len(m)*pairSize, nil
+	case mapFastI64I16:
+		m := *(*map[int64]int16)(mapPtr)
+		pairSize := 10
+		if md.kIsEnum {
+			pairSize = 6
+		}
+		return 6 + len(m)*pairSize, nil
 	case mapFastI32Str:
 		m := *(*map[int32]string)(mapPtr)
 		sz := 6 + len(m)*4
@@ -416,7 +447,11 @@ func measureMap(md *mapDesc, mapPtr unsafe.Pointer) (int, error) {
 		return 6 + len(m)*8, nil
 	case mapFastI32I64:
 		m := *(*map[int32]int64)(mapPtr)
-		return 6 + len(m)*12, nil
+		pairSize := 12
+		if md.vIsEnum {
+			pairSize = 8
+		}
+		return 6 + len(m)*pairSize, nil
 	case mapFastI16Str:
 		m := *(*map[int16]string)(mapPtr)
 		sz := 6 + len(m)*2
@@ -513,10 +548,110 @@ func measureMap(md *mapDesc, mapPtr unsafe.Pointer) (int, error) {
 			sz += len(v)
 		}
 		return sz, nil
+	case mapFastI64Ptr:
+		m := *(*map[int64]unsafe.Pointer)(mapPtr)
+		if len(m) == 0 {
+			return 6, nil
+		}
+		kSize := 8
+		if md.kIsEnum {
+			kSize = 4
+		}
+		sz := 6 + len(m)*kSize
+		if md.v.T == defs.T_map {
+			for _, v := range m {
+				n, err := measureMapRaw(md.vMapDesc, v)
+				if err != nil {
+					return sz, err
+				}
+				sz += n
+			}
+			return sz, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return sz, err
+		}
+		for _, v := range m {
+			if v == nil {
+				sz++
+				continue
+			}
+			n, err := runEncode(vProg, nil, nil, uintptr(v))
+			if err != nil {
+				return sz, err
+			}
+			sz += n
+		}
+		return sz, nil
+	case mapFastI32Ptr:
+		m := *(*map[int32]unsafe.Pointer)(mapPtr)
+		if len(m) == 0 {
+			return 6, nil
+		}
+		sz := 6 + len(m)*4
+		if md.v.T == defs.T_map {
+			for _, v := range m {
+				n, err := measureMapRaw(md.vMapDesc, v)
+				if err != nil {
+					return sz, err
+				}
+				sz += n
+			}
+			return sz, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return sz, err
+		}
+		for _, v := range m {
+			if v == nil {
+				sz++
+				continue
+			}
+			n, err := runEncode(vProg, nil, nil, uintptr(v))
+			if err != nil {
+				return sz, err
+			}
+			sz += n
+		}
+		return sz, nil
+	case mapFastStrPtr:
+		m := *(*map[string]unsafe.Pointer)(mapPtr)
+		if len(m) == 0 {
+			return 6, nil
+		}
+		sz := 6
+		if md.v.T == defs.T_map {
+			for k, v := range m {
+				n, err := measureMapRaw(md.vMapDesc, v)
+				if err != nil {
+					return sz, err
+				}
+				sz += 4 + len(k) + n
+			}
+			return sz, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return sz, err
+		}
+		for k, v := range m {
+			sz += 4 + len(k)
+			if v == nil {
+				sz++
+				continue
+			}
+			n, err := runEncode(vProg, nil, nil, uintptr(v))
+			if err != nil {
+				return sz, err
+			}
+			sz += n
+		}
+		return sz, nil
 	}
 
 	// General SwissMap-safe path via standard reflect.MapIter (zero reflect.NewAt / ptrTo, zero defer).
-	rawMap := *(*unsafe.Pointer)(mapPtr)
 	if rawMap == nil {
 		return 6, nil
 	}
@@ -733,6 +868,11 @@ func encodeI32Slice(buf []byte, s []int32, isSet bool) (int, error) {
 }
 
 func encodeMap(md *mapDesc, buf []byte, w thrift.NocopyWriter, mapPtr unsafe.Pointer) (int, error) {
+	return encodeMapRaw(md, buf, w, *(*unsafe.Pointer)(mapPtr))
+}
+
+func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.Pointer) (int, error) {
+	mapPtr := unsafe.Pointer(&rawMap)
 	if len(buf) < 6 {
 		return 0, errNoMem
 	}
@@ -761,15 +901,28 @@ func encodeMap(md *mapDesc, buf []byte, w thrift.NocopyWriter, mapPtr unsafe.Poi
 		m := *(*map[string]int64)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
-		for k, v := range m {
-			if pos+4+len(k)+8 > len(buf) {
-				return pos, errNoMem
+		if md.vIsEnum {
+			for k, v := range m {
+				if pos+4+len(k)+4 > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+				pos += 4
+				pos += copy(buf[pos:], k)
+				binary.BigEndian.PutUint32(buf[pos:], uint32(v))
+				pos += 4
 			}
-			binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
-			pos += 4
-			pos += copy(buf[pos:], k)
-			binary.BigEndian.PutUint64(buf[pos:], uint64(v))
-			pos += 8
+		} else {
+			for k, v := range m {
+				if pos+4+len(k)+8 > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+				pos += 4
+				pos += copy(buf[pos:], k)
+				binary.BigEndian.PutUint64(buf[pos:], uint64(v))
+				pos += 8
+			}
 		}
 		return pos, nil
 	case mapFastStrI32:
@@ -841,41 +994,119 @@ func encodeMap(md *mapDesc, buf []byte, w thrift.NocopyWriter, mapPtr unsafe.Poi
 		m := *(*map[int64]string)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
-		for k, v := range m {
-			if pos+8+4+len(v) > len(buf) {
-				return pos, errNoMem
+		if md.kIsEnum {
+			for k, v := range m {
+				if pos+4+4+len(v) > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				pos += 4
+				binary.BigEndian.PutUint32(buf[pos:], uint32(len(v)))
+				pos += 4
+				pos += copy(buf[pos:], v)
 			}
-			binary.BigEndian.PutUint64(buf[pos:], uint64(k))
-			pos += 8
-			binary.BigEndian.PutUint32(buf[pos:], uint32(len(v)))
-			pos += 4
-			pos += copy(buf[pos:], v)
+		} else {
+			for k, v := range m {
+				if pos+8+4+len(v) > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				pos += 8
+				binary.BigEndian.PutUint32(buf[pos:], uint32(len(v)))
+				pos += 4
+				pos += copy(buf[pos:], v)
+			}
 		}
 		return pos, nil
 	case mapFastI64I64:
 		m := *(*map[int64]int64)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
-		if pos+len(m)*16 > len(buf) {
-			return pos, errNoMem
-		}
-		for k, v := range m {
-			binary.BigEndian.PutUint64(buf[pos:], uint64(k))
-			binary.BigEndian.PutUint64(buf[pos+8:], uint64(v))
-			pos += 16
+		switch {
+		case !md.kIsEnum && !md.vIsEnum:
+			if pos+len(m)*16 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				binary.BigEndian.PutUint64(buf[pos+8:], uint64(v))
+				pos += 16
+			}
+		case md.kIsEnum && md.vIsEnum:
+			if pos+len(m)*8 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				binary.BigEndian.PutUint32(buf[pos+4:], uint32(v))
+				pos += 8
+			}
+		case md.kIsEnum:
+			if pos+len(m)*12 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				binary.BigEndian.PutUint64(buf[pos+4:], uint64(v))
+				pos += 12
+			}
+		default:
+			if pos+len(m)*12 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				binary.BigEndian.PutUint32(buf[pos+8:], uint32(v))
+				pos += 12
+			}
 		}
 		return pos, nil
 	case mapFastI64I32:
 		m := *(*map[int64]int32)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
-		if pos+len(m)*12 > len(buf) {
-			return pos, errNoMem
+		if md.kIsEnum {
+			if pos+len(m)*8 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				binary.BigEndian.PutUint32(buf[pos+4:], uint32(v))
+				pos += 8
+			}
+		} else {
+			if pos+len(m)*12 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				binary.BigEndian.PutUint32(buf[pos+8:], uint32(v))
+				pos += 12
+			}
 		}
-		for k, v := range m {
-			binary.BigEndian.PutUint64(buf[pos:], uint64(k))
-			binary.BigEndian.PutUint32(buf[pos+8:], uint32(v))
-			pos += 12
+		return pos, nil
+	case mapFastI64I16:
+		m := *(*map[int64]int16)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		pos := 6
+		if md.kIsEnum {
+			if pos+len(m)*6 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				binary.BigEndian.PutUint16(buf[pos+4:], uint16(v))
+				pos += 6
+			}
+		} else {
+			if pos+len(m)*10 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				binary.BigEndian.PutUint16(buf[pos+8:], uint16(v))
+				pos += 10
+			}
 		}
 		return pos, nil
 	case mapFastI32Str:
@@ -910,13 +1141,24 @@ func encodeMap(md *mapDesc, buf []byte, w thrift.NocopyWriter, mapPtr unsafe.Poi
 		m := *(*map[int32]int64)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
-		if pos+len(m)*12 > len(buf) {
-			return pos, errNoMem
-		}
-		for k, v := range m {
-			binary.BigEndian.PutUint32(buf[pos:], uint32(k))
-			binary.BigEndian.PutUint64(buf[pos+4:], uint64(v))
-			pos += 12
+		if md.vIsEnum {
+			if pos+len(m)*8 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				binary.BigEndian.PutUint32(buf[pos+4:], uint32(v))
+				pos += 8
+			}
+		} else {
+			if pos+len(m)*12 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				binary.BigEndian.PutUint64(buf[pos+4:], uint64(v))
+				pos += 12
+			}
 		}
 		return pos, nil
 	case mapFastI16Str:
@@ -1161,10 +1403,164 @@ func encodeMap(md *mapDesc, buf []byte, w thrift.NocopyWriter, mapPtr unsafe.Poi
 			pos += copy(buf[pos:], v)
 		}
 		return pos, nil
+	case mapFastI64Ptr:
+		m := *(*map[int64]unsafe.Pointer)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		if len(m) == 0 {
+			return 6, nil
+		}
+		pos := 6
+		kSize := 8
+		if md.kIsEnum {
+			kSize = 4
+		}
+		if md.v.T == defs.T_map {
+			for k, v := range m {
+				if pos+kSize > len(buf) {
+					return pos, errNoMem
+				}
+				if md.kIsEnum {
+					binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				} else {
+					binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				}
+				pos += kSize
+				n, err := encodeMapRaw(md.vMapDesc, buf[pos:], w, v)
+				if err != nil {
+					return pos + n, err
+				}
+				pos += n
+			}
+			return pos, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return pos, err
+		}
+		for k, v := range m {
+			if pos+kSize > len(buf) {
+				return pos, errNoMem
+			}
+			if md.kIsEnum {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+			} else {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+			}
+			pos += kSize
+			if v == nil {
+				if pos >= len(buf) {
+					return pos, errNoMem
+				}
+				buf[pos] = 0
+				pos++
+				continue
+			}
+			n, err := runEncode(vProg, buf[pos:], w, uintptr(v))
+			if err != nil {
+				return pos + n, err
+			}
+			pos += n
+		}
+		return pos, nil
+	case mapFastI32Ptr:
+		m := *(*map[int32]unsafe.Pointer)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		if len(m) == 0 {
+			return 6, nil
+		}
+		pos := 6
+		if md.v.T == defs.T_map {
+			for k, v := range m {
+				if pos+4 > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+				pos += 4
+				n, err := encodeMapRaw(md.vMapDesc, buf[pos:], w, v)
+				if err != nil {
+					return pos + n, err
+				}
+				pos += n
+			}
+			return pos, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return pos, err
+		}
+		for k, v := range m {
+			if pos+4 > len(buf) {
+				return pos, errNoMem
+			}
+			binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+			pos += 4
+			if v == nil {
+				if pos >= len(buf) {
+					return pos, errNoMem
+				}
+				buf[pos] = 0
+				pos++
+				continue
+			}
+			n, err := runEncode(vProg, buf[pos:], w, uintptr(v))
+			if err != nil {
+				return pos + n, err
+			}
+			pos += n
+		}
+		return pos, nil
+	case mapFastStrPtr:
+		m := *(*map[string]unsafe.Pointer)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		if len(m) == 0 {
+			return 6, nil
+		}
+		pos := 6
+		if md.v.T == defs.T_map {
+			for k, v := range m {
+				if pos+4+len(k) > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+				pos += 4
+				pos += copy(buf[pos:], k)
+				n, err := encodeMapRaw(md.vMapDesc, buf[pos:], w, v)
+				if err != nil {
+					return pos + n, err
+				}
+				pos += n
+			}
+			return pos, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return pos, err
+		}
+		for k, v := range m {
+			if pos+4+len(k) > len(buf) {
+				return pos, errNoMem
+			}
+			binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+			pos += 4
+			pos += copy(buf[pos:], k)
+			if v == nil {
+				if pos >= len(buf) {
+					return pos, errNoMem
+				}
+				buf[pos] = 0
+				pos++
+				continue
+			}
+			n, err := runEncode(vProg, buf[pos:], w, uintptr(v))
+			if err != nil {
+				return pos + n, err
+			}
+			pos += n
+		}
+		return pos, nil
 	}
 
 	// General SwissMap-safe path (zero reflect.NewAt / ptrTo, zero defer).
-	rawMap := *(*unsafe.Pointer)(mapPtr)
 	if rawMap == nil {
 		binary.BigEndian.PutUint32(buf[2:], 0)
 		return 6, nil

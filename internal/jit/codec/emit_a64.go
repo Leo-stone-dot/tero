@@ -1154,6 +1154,28 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.ldrhReg(d64FID, d64BUF, d64IC)
 		g.a.rev16(d64FID, d64FID)
 		g.a.addImm(d64IC, d64IC, 2, aX7)
+	case dExpectHdr:
+		// Speculative 3B header check (page-boundary safe: check IC+3 <= BLEN before loading).
+		g.a.addImm(aX1, d64IC, 3, aX7)
+		g.a.cmpReg(aX1, d64BLEN)
+		g.a.bCond(aHI, g.lbl[in.to])
+		g.a.addReg(aX2, d64BUF, d64IC)
+		g.a.ldrb(aX3, aX2, 0)
+		g.a.cmpImm(aX3, uint64(in.uv)&0xff, aX7)
+		g.a.bCond(aNE, g.lbl[in.to])
+		g.a.ldurh(aX3, aX2, 1)
+		idBE := ((uint64(in.iv) & 0xff) << 8) | ((uint64(in.iv) >> 8) & 0xff)
+		g.a.cmpImm(aX3, idBE, aX7)
+		g.a.bCond(aNE, g.lbl[in.to])
+		g.a.mov(d64IC, aX1)
+	case dExpectStop:
+		// Speculative 1B tSTOP (0x00) check.
+		g.a.addImm(aX1, d64IC, 1, aX7)
+		g.a.cmpReg(aX1, d64BLEN)
+		g.a.bCond(aHI, g.lEOF)
+		g.a.ldrbReg(aX3, d64BUF, d64IC)
+		g.a.cbnz(aX3, g.lbl[in.to])
+		g.a.mov(d64IC, aX1)
 	case dDenseSwitch:
 		lDefault := g.a.newLabel()
 		g.a.subImm(aX1, d64FID, int64(in.uv), aX7)

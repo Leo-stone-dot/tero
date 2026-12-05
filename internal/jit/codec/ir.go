@@ -63,6 +63,10 @@ const (
 	mapFastI32F64
 	mapFastI64Bin
 	mapFastI32Bin
+	mapFastI64I16
+	mapFastI64Ptr
+	mapFastI32Ptr
+	mapFastStrPtr
 )
 
 type mapScratch struct {
@@ -88,6 +92,8 @@ type mapDesc struct {
 	kBackingType reflect.Type
 	vBackingType reflect.Type
 	fast         mapFastKind
+	kIsEnum      bool
+	vIsEnum      bool
 	vIsSet       bool
 	opts         opts.Options
 	scratchPool  sync.Pool
@@ -117,6 +123,18 @@ func (md *mapDesc) getScratch() *mapScratch {
 func (md *mapDesc) putScratch(s *mapScratch) {
 	// Clear references before pooling so GC doesn't retain user objects or maps.
 	s.iter.Reset(reflect.Value{})
+	*(*unsafe.Pointer)(s.mp) = nil
+	if !md.k.IsSimpleType() {
+		s.kv.SetZero()
+	}
+	if !md.v.IsSimpleType() {
+		s.vv.SetZero()
+	}
+	md.scratchPool.Put(s)
+}
+
+func (md *mapDesc) putDecScratch(s *mapScratch) {
+	// Decode never uses s.iter; skip s.iter.Reset(reflect.Value{}) overhead.
 	*(*unsafe.Pointer)(s.mp) = nil
 	if !md.k.IsSimpleType() {
 		s.kv.SetZero()
@@ -163,73 +181,97 @@ func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 		vIsSet: vt.V.T == defs.T_set,
 		opts:   o,
 	}
-	// Only enable monomorphic Go casts when key and value are exact built-in types (not named aliases/enums).
+	// Enable monomorphic Go-compiler-generated SwissMap fast paths for exact built-ins,
+	// named Thrift enums (underlying int64), and pointer/map values (1-word GC-scanned pointer).
 	if vt.S.PkgPath() == "" {
 		k, v := vt.K, vt.V
 		kNamed := k.S.PkgPath() != ""
 		vNamed := v.S.PkgPath() != ""
-		if !kNamed && !vNamed {
-			vIsSeq := v.T == defs.T_list || v.T == defs.T_set
-			vElemUnnamed := vIsSeq && v.V != nil && v.V.S.PkgPath() == ""
-			vIsBin := v.T == defs.T_binary && v.S.Elem().PkgPath() == ""
-			kIsI64 := k.T == defs.T_i64 && k.S.Kind() == reflect.Int64
-			kIsI32 := k.T == defs.T_i32 && k.S.Kind() == reflect.Int32
-			switch {
-			case k.T == defs.T_string && v.T == defs.T_string:
-				md.fast = mapFastStrStr
-			case k.T == defs.T_string && v.T == defs.T_i64 && v.S.Kind() == reflect.Int64:
-				md.fast = mapFastStrI64
-			case k.T == defs.T_string && v.T == defs.T_i32 && v.S.Kind() == reflect.Int32:
-				md.fast = mapFastStrI32
-			case k.T == defs.T_string && v.T == defs.T_bool:
-				md.fast = mapFastStrBool
-			case k.T == defs.T_string && v.T == defs.T_double:
-				md.fast = mapFastStrF64
-			case k.T == defs.T_string && vIsBin:
-				md.fast = mapFastStrBin
-			case k.T == defs.T_string && vElemUnnamed && v.V.T == defs.T_string:
-				md.fast = mapFastStrListStr
-			case k.T == defs.T_string && vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64:
-				md.fast = mapFastStrListI64
-			case k.T == defs.T_string && vElemUnnamed && v.V.T == defs.T_i32 && v.V.S.Kind() == reflect.Int32:
-				md.fast = mapFastStrListI32
-			case kIsI64 && v.T == defs.T_string:
-				md.fast = mapFastI64Str
-			case kIsI64 && v.T == defs.T_i64 && v.S.Kind() == reflect.Int64:
-				md.fast = mapFastI64I64
-			case kIsI64 && v.T == defs.T_i32 && v.S.Kind() == reflect.Int32:
-				md.fast = mapFastI64I32
-			case kIsI64 && v.T == defs.T_bool:
-				md.fast = mapFastI64Bool
-			case kIsI64 && v.T == defs.T_double:
-				md.fast = mapFastI64F64
-			case kIsI64 && vIsBin:
-				md.fast = mapFastI64Bin
-			case kIsI64 && vElemUnnamed && v.V.T == defs.T_string:
-				md.fast = mapFastI64ListStr
-			case kIsI64 && vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64:
-				md.fast = mapFastI64ListI64
-			case kIsI64 && vElemUnnamed && v.V.T == defs.T_i32 && v.V.S.Kind() == reflect.Int32:
-				md.fast = mapFastI64ListI32
-			case kIsI32 && v.T == defs.T_string:
-				md.fast = mapFastI32Str
-			case kIsI32 && v.T == defs.T_i32 && v.S.Kind() == reflect.Int32:
-				md.fast = mapFastI32I32
-			case kIsI32 && v.T == defs.T_i64 && v.S.Kind() == reflect.Int64:
-				md.fast = mapFastI32I64
-			case kIsI32 && v.T == defs.T_bool:
-				md.fast = mapFastI32Bool
-			case kIsI32 && v.T == defs.T_double:
-				md.fast = mapFastI32F64
-			case kIsI32 && vIsBin:
-				md.fast = mapFastI32Bin
-			case kIsI32 && vElemUnnamed && v.V.T == defs.T_string:
-				md.fast = mapFastI32ListStr
-			case k.T == defs.T_i16 && v.T == defs.T_string:
-				md.fast = mapFastI16Str
-			case k.T == defs.T_i8 && v.T == defs.T_string:
-				md.fast = mapFastI8Str
-			}
+		kIsEnum := k.T == defs.T_enum && k.S.Kind() == reflect.Int64
+		vIsEnum := v.T == defs.T_enum && v.S.Kind() == reflect.Int64
+		md.kIsEnum = kIsEnum
+		md.vIsEnum = vIsEnum
+
+		kIsStr := k.T == defs.T_string && !kNamed && k.S.Kind() == reflect.String
+		kIsI64Pure := k.T == defs.T_i64 && !kNamed && k.S.Kind() == reflect.Int64
+		kIsI64 := kIsI64Pure || kIsEnum
+		kIsI32 := k.T == defs.T_i32 && !kNamed && k.S.Kind() == reflect.Int32
+
+		vIsStr := v.T == defs.T_string && !vNamed && v.S.Kind() == reflect.String
+		vIsI64Pure := v.T == defs.T_i64 && !vNamed && v.S.Kind() == reflect.Int64
+		vIsI64 := vIsI64Pure || vIsEnum
+		vIsI32 := v.T == defs.T_i32 && !vNamed && v.S.Kind() == reflect.Int32
+		vIsI16 := v.T == defs.T_i16 && !vNamed && v.S.Kind() == reflect.Int16
+		vIsSeq := !vNamed && (v.T == defs.T_list || v.T == defs.T_set)
+		vElemUnnamed := vIsSeq && v.V != nil && v.V.S.PkgPath() == ""
+		vIsBin := !vNamed && v.T == defs.T_binary && v.S.Elem().PkgPath() == ""
+		vIsPtrOrMap := (v.T == defs.T_pointer || v.T == defs.T_map) &&
+			(v.S.Kind() == reflect.Ptr || v.S.Kind() == reflect.Map) &&
+			v.S.Size() == 8
+
+		switch {
+		case kIsStr && vIsStr:
+			md.fast = mapFastStrStr
+		case kIsStr && vIsI64:
+			md.fast = mapFastStrI64
+		case kIsStr && vIsI32:
+			md.fast = mapFastStrI32
+		case kIsStr && !vNamed && v.T == defs.T_bool:
+			md.fast = mapFastStrBool
+		case kIsStr && !vNamed && v.T == defs.T_double:
+			md.fast = mapFastStrF64
+		case kIsStr && vIsBin:
+			md.fast = mapFastStrBin
+		case kIsStr && vElemUnnamed && v.V.T == defs.T_string:
+			md.fast = mapFastStrListStr
+		case kIsStr && vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64:
+			md.fast = mapFastStrListI64
+		case kIsStr && vElemUnnamed && v.V.T == defs.T_i32 && v.V.S.Kind() == reflect.Int32:
+			md.fast = mapFastStrListI32
+		case kIsStr && vIsPtrOrMap:
+			md.fast = mapFastStrPtr
+		case kIsI64 && vIsStr:
+			md.fast = mapFastI64Str
+		case kIsI64 && vIsI64:
+			md.fast = mapFastI64I64
+		case kIsI64 && vIsI32:
+			md.fast = mapFastI64I32
+		case kIsI64 && vIsI16:
+			md.fast = mapFastI64I16
+		case kIsI64 && vIsPtrOrMap:
+			md.fast = mapFastI64Ptr
+		case kIsI64Pure && !vNamed && v.T == defs.T_bool:
+			md.fast = mapFastI64Bool
+		case kIsI64Pure && !vNamed && v.T == defs.T_double:
+			md.fast = mapFastI64F64
+		case kIsI64Pure && vIsBin:
+			md.fast = mapFastI64Bin
+		case kIsI64Pure && vElemUnnamed && v.V.T == defs.T_string:
+			md.fast = mapFastI64ListStr
+		case kIsI64Pure && vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64:
+			md.fast = mapFastI64ListI64
+		case kIsI64Pure && vElemUnnamed && v.V.T == defs.T_i32 && v.V.S.Kind() == reflect.Int32:
+			md.fast = mapFastI64ListI32
+		case kIsI32 && vIsStr:
+			md.fast = mapFastI32Str
+		case kIsI32 && vIsI32:
+			md.fast = mapFastI32I32
+		case kIsI32 && vIsI64:
+			md.fast = mapFastI32I64
+		case kIsI32 && vIsPtrOrMap:
+			md.fast = mapFastI32Ptr
+		case kIsI32 && !vNamed && v.T == defs.T_bool:
+			md.fast = mapFastI32Bool
+		case kIsI32 && !vNamed && v.T == defs.T_double:
+			md.fast = mapFastI32F64
+		case kIsI32 && vIsBin:
+			md.fast = mapFastI32Bin
+		case kIsI32 && vElemUnnamed && v.V.T == defs.T_string:
+			md.fast = mapFastI32ListStr
+		case !kNamed && k.T == defs.T_i16 && vIsStr:
+			md.fast = mapFastI16Str
+		case !kNamed && k.T == defs.T_i8 && vIsStr:
+			md.fast = mapFastI8Str
 		}
 	}
 	if md.k.T == defs.T_map {
@@ -1103,6 +1145,8 @@ const (
 	dListIfZero     // if top.Counter == 0 -> goto To
 	dListNext       // top.Counter--; if top.Counter > 0 { WP += Iv; ObjOff += Iv; goto To }
 	dStructReadHdr  // read 1B tag into TAG; if 0 -> goto To; else read 2B BE fieldID into scratch
+	dExpectHdr      // speculative 3B header check (Uv=tag, Iv=fieldID); on mismatch or <3B avail -> goto To
+	dExpectStop     // speculative 1B tSTOP (0x00) check; on non-zero -> goto To; on EOF -> lEOF
 	dDenseSwitch    // compact jump table: base=Uv, targets=Sw (entry -1 => fallthrough to skip)
 	dSparseSwitch   // binary search: Sw[:len/2]=sorted IDs, Sw[len/2:]=targets
 	dCheckTag       // if TAG != Uv -> goto To
@@ -1130,7 +1174,7 @@ type decInstr struct {
 
 func (i decInstr) isBranch() bool {
 	switch i.op {
-	case dGoto, dListIfZero, dListNext, dStructReadHdr, dDenseSwitch, dSparseSwitch, dCheckTag:
+	case dGoto, dListIfZero, dListNext, dStructReadHdr, dExpectHdr, dExpectStop, dDenseSwitch, dSparseSwitch, dCheckTag:
 		return true
 	}
 	return false
@@ -1445,6 +1489,75 @@ func (c *decCompiler) compileStruct(sp int, vt *defs.Type) {
 		for i := range cases {
 			cases[i] = -1
 		}
+	}
+
+	// Speculative zero-code-duplication in-order fallthrough for structs with <= 32 fields:
+	// Hot path executes straight-line with 0 taken branches when fields arrive in ascending ID order.
+	// Mismatches (missing optional, out-of-order, unknown, type-mismatch, or <3B remaining) branch
+	// to the out-of-line slow switch, which re-enters the shared field body and resumes fallthrough!
+	if len(fvs) <= 32 {
+		expectPCs := make([]int, len(fvs)+1)
+		bodyPCs := make([]int, len(fvs))
+		for idx, fv := range fvs {
+			expectPCs[idx] = c.ir.emit(decInstr{op: dExpectHdr, uv: int32(fv.Type.Tag()), iv: int64(fv.ID)})
+			bodyPCs[idx] = len(c.ir.ins)
+			if fv.Spec == defs.Required {
+				if inlineReq {
+					c.ir.emit(decInstr{op: dReqInlineMark, iv: int64(reqBitIdx[fv.ID])})
+				} else {
+					c.ir.emit(decInstr{op: dReqMultiMark, iv: int64(fv.ID)})
+				}
+			}
+			off := int64(fv.F)
+			if off != 0 {
+				c.ir.emit(decInstr{op: dSeek, iv: off})
+			}
+			c.compileOne(sp+1, fv.Type, fv.Opts)
+			if off != 0 {
+				c.ir.emit(decInstr{op: dSeek, iv: -off})
+			}
+		}
+		expectPCs[len(fvs)] = c.ir.emit(decInstr{op: dExpectStop})
+
+		stopPC := len(c.ir.ins)
+		if len(reqIDs) > 0 {
+			if inlineReq {
+				c.ir.emit(decInstr{op: dReqInlineCheck, uv: int32(reqDescIdx)})
+			} else {
+				c.ir.emit(decInstr{op: dReqMultiCheck, iv: int64(reqDescIdx)})
+			}
+		}
+		c.ir.emit(decInstr{op: dPop})
+		jEnd := c.ir.emit(decInstr{op: dGoto})
+
+		// Out-of-line slow dispatch switch.
+		slowPC := len(c.ir.ins)
+		for _, epc := range expectPCs {
+			c.ir.ins[epc].to = slowPC
+		}
+		c.ir.emit(decInstr{op: dStructReadHdr, to: stopPC})
+		swOp := dDenseSwitch
+		if useSparse {
+			swOp = dSparseSwitch
+		}
+		c.ir.emit(decInstr{op: swOp, uv: int32(base), sw: cases})
+		skipPC := c.ir.emit(decInstr{op: dSkipField})
+		c.ir.emit(decInstr{op: dGoto, to: slowPC})
+
+		// Tiny tag-check stubs jumping into shared field bodies (zero body duplication).
+		for idx, fv := range fvs {
+			stubPC := len(c.ir.ins)
+			if useSparse {
+				cases[idx] = int(fv.ID)
+				cases[len(fvs)+idx] = stubPC
+			} else {
+				cases[int(fv.ID)-base] = stubPC
+			}
+			c.ir.emit(decInstr{op: dCheckTag, uv: int32(fv.Type.Tag()), to: skipPC})
+			c.ir.emit(decInstr{op: dGoto, to: bodyPCs[idx]})
+		}
+		c.ir.pin(jEnd)
+		return
 	}
 
 	loopPC := len(c.ir.ins)

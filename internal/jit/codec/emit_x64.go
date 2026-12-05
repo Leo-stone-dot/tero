@@ -1122,6 +1122,28 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.MOVZWQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.R11)
 		p.ROLW(8, x86_64.R11w)
 		p.ADDQ(int64(2), x86_64.RBX)
+	case dExpectHdr:
+		// Speculative 3B header check (page-boundary safe: check IC+3 <= BLEN before loading).
+		p.LEAQ(xPtr(x86_64.RBX, 3), x86_64.RAX)
+		p.CMPQ(x86_64.R13, x86_64.RAX)
+		p.JA(g.lbl[in.to])
+		p.MOVZBQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RCX)
+		p.CMPQ(int64(in.uv)&0xff, x86_64.RCX)
+		p.JNE(g.lbl[in.to])
+		p.MOVZWQ(xSib(x86_64.R12, x86_64.RBX, 1, 1), x86_64.RCX)
+		idBE := int64(((uint64(in.iv) & 0xff) << 8) | ((uint64(in.iv) >> 8) & 0xff))
+		p.CMPQ(idBE, x86_64.RCX)
+		p.JNE(g.lbl[in.to])
+		p.MOVQ(x86_64.RAX, x86_64.RBX)
+	case dExpectStop:
+		// Speculative 1B tSTOP (0x00) check.
+		p.LEAQ(xPtr(x86_64.RBX, 1), x86_64.RAX)
+		p.CMPQ(x86_64.R13, x86_64.RAX)
+		p.JA(g.lEOF)
+		p.MOVZBQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RCX)
+		p.TESTQ(x86_64.RCX, x86_64.RCX)
+		p.JNZ(g.lbl[in.to])
+		p.MOVQ(x86_64.RAX, x86_64.RBX)
 	case dDenseSwitch:
 		lDef := g.newLabel("dswdef")
 		tabRef := g.newLabel("dswtab")
