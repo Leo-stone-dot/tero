@@ -87,7 +87,7 @@ func Append(b []byte, v interface{}) ([]byte, error) {
 func Decode(b []byte, v interface{}) (int, error) {
 	panicIfHackErr()
 	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Ptr {
+	if rv.Kind() != reflect.Pointer {
 		return 0, errors.New("not a pointer")
 	}
 	if rv.IsNil() {

@@ -63,7 +63,7 @@ type encProg struct {
 
 func isDirectIface(t reflect.Type) bool {
 	switch t.Kind() {
-	case reflect.Ptr, reflect.Map, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.UnsafePointer:
 		return true
 	case reflect.Array:
 		return t.Len() == 1 && isDirectIface(t.Elem())
@@ -78,7 +78,7 @@ func resolveEncoder(key uintptr, vt reflect.Type, o opts.Options) (*encProg, err
 	if p, ok := encCache.get(key); ok {
 		return p, nil
 	}
-	if vt.Kind() == reflect.Ptr {
+	if vt.Kind() == reflect.Pointer {
 		ep, err := resolveEncoder(rtypeKey(vt.Elem()), vt.Elem(), o)
 		if err != nil {
 			return nil, err

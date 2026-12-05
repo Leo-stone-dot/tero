@@ -63,7 +63,7 @@ func (e DecodeError) Error() string {
 	if e.vt == nil {
 		return "frugal: unmarshal to nil interface"
 	}
-	if e.vt.Kind() == reflect.Ptr {
+	if e.vt.Kind() == reflect.Pointer {
 		return "frugal: unmarshal to nil " + e.vt.String()
 	}
 	return "frugal: unmarshal to non-pointer " + e.vt.String()
@@ -351,7 +351,7 @@ func DecodeObject(buf []byte, val interface{}) (int, error) {
 	prog, ok := ptrDecCache.get(ptrKey)
 	if !ok {
 		vt := reflect.TypeOf(val)
-		if vt.Kind() != reflect.Ptr {
+		if vt.Kind() != reflect.Pointer {
 			return 0, DecodeError{vt}
 		}
 		if data == nil {

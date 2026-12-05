@@ -176,7 +176,7 @@ func newTType(x *defs.Type) *tType {
 	t.Align = x.S.Align()
 
 	switch t.RT.Kind() {
-	case reflect.Array, reflect.Map, reflect.Ptr, reflect.Slice, reflect.String, reflect.Struct:
+	case reflect.Array, reflect.Map, reflect.Pointer, reflect.Slice, reflect.String, reflect.Struct:
 		t.HasPointers = true
 		t.SliceRT = reflect.SliceOf(t.RT)
 	}

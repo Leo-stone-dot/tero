@@ -43,7 +43,7 @@ func GetSize(vt reflect.Type) int {
 		return 8
 	case reflect.Map:
 		return -1
-	case reflect.Ptr:
+	case reflect.Pointer:
 		return -1
 	case reflect.Slice:
 		return -1

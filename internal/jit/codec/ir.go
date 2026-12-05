@@ -206,7 +206,7 @@ func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 		vElemUnnamed := vIsSeq && v.V != nil && v.V.S.PkgPath() == ""
 		vIsBin := !vNamed && v.T == defs.T_binary && v.S.Elem().PkgPath() == ""
 		vIsPtrOrMap := (v.T == defs.T_pointer || v.T == defs.T_map) &&
-			(v.S.Kind() == reflect.Ptr || v.S.Kind() == reflect.Map) &&
+			(v.S.Kind() == reflect.Pointer || v.S.Kind() == reflect.Map) &&
 			v.S.Size() == 8
 
 		switch {
@@ -383,7 +383,6 @@ func probeInitDefault(st reflect.Type) (*initDefaultInfo, error) {
 type reqDesc struct {
 	structType reflect.Type
 	reqIDs     []uint16
-	wordIdx    int // for inline single-word errors
 }
 
 // --- Encoder IR ---

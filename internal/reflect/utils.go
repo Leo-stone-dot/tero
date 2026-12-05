@@ -25,7 +25,7 @@ import (
 
 // only be used when NewRequiredFieldNotSetException
 func lookupFieldName(rt reflect.Type, offset uintptr) string {
-	for rt.Kind() == reflect.Ptr {
+	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
 	}
 	for i := 0; i < rt.NumField(); i++ {

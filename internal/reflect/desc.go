@@ -47,7 +47,7 @@ var errType = errors.New("not pointer to struct")
 func createStructDesc(rv reflect.Value) (*structDesc, error) {
 	rt := rv.Type()
 	if rt.Kind() != reflect.Struct {
-		if rt.Kind() != reflect.Ptr {
+		if rt.Kind() != reflect.Pointer {
 			return nil, errType
 		}
 		rt = rt.Elem()
@@ -74,7 +74,7 @@ func createStructDesc(rv reflect.Value) (*structDesc, error) {
 		return nil, err
 	}
 	sds.Set(abiType, sd)
-	if rv.Kind() == reflect.Ptr {
+	if rv.Kind() == reflect.Pointer {
 		sds.Set(rvTypePtr(rv), sd) // *struct and struct share the same structDesc
 	}
 	return sd, nil
@@ -166,7 +166,7 @@ type structDesc struct {
 }
 
 func newStructDesc(t reflect.Type) (*structDesc, error) {
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {
@@ -324,7 +324,7 @@ func (f *tField) fromDefsField(x defs.Field) {
 
 	// for SkipEncodeDefault
 	v := x.Default
-	for v.Kind() == reflect.Ptr {
+	for v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 	if !v.IsValid() {

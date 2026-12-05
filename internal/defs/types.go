@@ -290,7 +290,7 @@ func doParseType(vt reflect.Type, def string, i *int, allowPtrs bool) (*Type, er
 	var ret *Type
 
 	/* dereference the pointer if possible */
-	if ret = newType(); vt.Kind() == reflect.Ptr {
+	if ret = newType(); vt.Kind() == reflect.Pointer {
 		ret.S = vt
 		ret.T = T_pointer
 
