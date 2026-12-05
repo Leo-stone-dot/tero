@@ -16,7 +16,9 @@
 
 package reflect
 
-import "sync"
+import (
+	"sync"
+)
 
 type unknownFieldIdx struct {
 	off int
@@ -43,7 +45,8 @@ func (p *unknownFields) Size() int {
 }
 
 func (p *unknownFields) Copy(b []byte) []byte {
-	ret := make([]byte, p.Size())
+	sz := p.Size()
+	ret := make([]byte, sz)
 	off := 0
 	for _, x := range p.offs {
 		copy(ret[off:], b[x.off:x.off+x.sz])

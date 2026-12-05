@@ -17,13 +17,15 @@
 package frugal
 
 import (
+	"fmt"
+
 	"github.com/cloudwego/frugal/internal/reflect"
 	"github.com/cloudwego/gopkg/protocol/thrift"
 )
 
 // EncodedSize measures the encoded size of val.
 func EncodedSize(val interface{}) int {
-	if nojit {
+	if isNoJIT() {
 		return reflect.EncodedSize(val)
 	}
 	return jitEncodedSize(val)
@@ -32,15 +34,23 @@ func EncodedSize(val interface{}) int {
 // EncodeObject serializes val into buf with Thrift Binary Protocol, with optional Zero-Copy thrift.NocopyWriter.
 // buf must be large enough to contain the entire serialization result.
 func EncodeObject(buf []byte, w thrift.NocopyWriter, val interface{}) (int, error) {
-	if nojit {
-		return reflect.Encode(buf, val) // TODO: impl thrift.NocopyWriter
+	if isNoJIT() {
+		ret, err := reflect.Append(buf[:0], val)
+		if len(ret) > len(buf) {
+			return 0, fmt.Errorf("index out of range [%d] with length %d.\n"+ //nolint:staticcheck // ST1005: newlines
+				"Please make sure the input will not be changed after calling EncodedSize or during EncodeObject(concurrency issues).",
+				len(ret), len(buf))
+		}
+		return len(ret), err
 	}
 	return jitEncodeObject(buf, w, val)
 }
 
 // DecodeObject deserializes buf into val with Thrift Binary Protocol.
+// Strings and binary slices decoded from fields tagged with "nocopy" reference buf directly.
+// Do not modify or reuse buf while those values are in use.
 func DecodeObject(buf []byte, val interface{}) (int, error) {
-	if nojit {
+	if isNoJIT() {
 		return reflect.Decode(buf, val)
 	}
 	return jitDecodeObject(buf, val)

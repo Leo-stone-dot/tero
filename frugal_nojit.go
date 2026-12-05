@@ -24,7 +24,9 @@ import (
 	"github.com/cloudwego/gopkg/protocol/thrift"
 )
 
-const nojit = true
+func isNoJIT() bool { return true }
+
+func setNoJIT(v bool) {}
 
 func jitEncodedSize(val interface{}) int {
 	panic("JIT is disabled on this build target")

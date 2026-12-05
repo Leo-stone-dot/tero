@@ -273,14 +273,14 @@ func BenchmarkAllSize_Marshal_Frugal_Reflect(b *testing.B) {
 			b.SetBytes(int64(len(s.bytes)))
 			v := s.val
 			buf := make([]byte, freflect.EncodedSize(v))
-			n, err := freflect.Encode(buf, v)
+			ret, err := freflect.Append(buf[:0], v)
 			require.NoError(b, err)
-			require.Equal(b, len(buf), n)
-			assert.Equal(b, len(s.bytes), n)
+			require.Equal(b, len(buf), len(ret))
+			assert.Equal(b, len(s.bytes), len(ret))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				_ = freflect.EncodedSize(v)
-				_, _ = freflect.Encode(buf, v)
+				_, _ = freflect.Append(buf[:0], v)
 			}
 		})
 	}
@@ -433,7 +433,7 @@ func BenchmarkAllSize_Parallel_Marshal_Frugal_Reflect(b *testing.B) {
 				buf := make([]byte, freflect.EncodedSize(v))
 				for pb.Next() {
 					freflect.EncodedSize(v)
-					_, _ = freflect.Encode(buf, v)
+					_, _ = freflect.Append(buf[:0], v)
 				}
 			})
 		})

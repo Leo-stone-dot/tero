@@ -61,8 +61,16 @@ func createStructDesc(rv reflect.Value) (*structDesc, error) {
 	if sd := sds.Get(abiType); sd != nil {
 		return sd, nil
 	}
+	prefetchedTypes, prefetchedDescs = nil, nil
 	sd, err := newStructDescAndPrefetch(rt)
 	if err != nil {
+		// clean up partial state if prefetch fails on a recursive type
+		for _, t := range prefetchedTypes {
+			t.Sd = nil
+		}
+		for _, t := range prefetchedDescs {
+			delete(prefetchStructDescCache, t)
+		}
 		return nil, err
 	}
 	sds.Set(abiType, sd)
@@ -74,6 +82,12 @@ func createStructDesc(rv reflect.Value) (*structDesc, error) {
 
 var prefetchStructDescCache = map[reflect.Type]*structDesc{}
 
+// recorded during createStructDesc to roll back on error
+var (
+	prefetchedTypes []*tType
+	prefetchedDescs []reflect.Type
+)
+
 func newStructDescAndPrefetch(t reflect.Type) (*structDesc, error) {
 	if sd := prefetchStructDescCache[t]; sd != nil {
 		return sd, nil
@@ -83,44 +97,46 @@ func newStructDescAndPrefetch(t reflect.Type) (*structDesc, error) {
 		return nil, err
 	}
 	prefetchStructDescCache[t] = sd
+	prefetchedDescs = append(prefetchedDescs, t)
 	if err := prefetchSubStructDesc(sd); err != nil {
-		delete(prefetchStructDescCache, t)
 		return nil, err
 	}
 	return sd, nil
 }
 
-func prefetchTypeStructDesc(t *tType) error {
-	if t == nil {
-		return nil
-	}
-	switch t.T {
-	case tSTRUCT:
-		if t.Sd != nil {
-			return nil
+func prefetchSubStructDesc(d *structDesc) error {
+	for i := range d.fields {
+		f := d.fields[i]
+		switch f.Type.T {
+		case tSTRUCT, tMAP, tLIST, tSET:
+			if err := fetchStructDesc(f.Type); err != nil {
+				return err
+			}
 		}
-		sd, err := newStructDescAndPrefetch(t.RT)
-		if err != nil {
-			return err
-		}
-		t.Sd = sd
-	case tMAP:
-		if err := prefetchTypeStructDesc(t.K); err != nil {
-			return err
-		}
-		return prefetchTypeStructDesc(t.V)
-	case tLIST, tSET:
-		return prefetchTypeStructDesc(t.V)
 	}
 	return nil
 }
 
-func prefetchSubStructDesc(d *structDesc) error {
-	for i := range d.fields {
-		if err := prefetchTypeStructDesc(d.fields[i].Type); err != nil {
+func fetchStructDesc(t *tType) error {
+	if t.T == tMAP {
+		err := fetchStructDesc(t.K)
+		if err != nil {
 			return err
 		}
+		return fetchStructDesc(t.V)
 	}
+	if t.T == tLIST || t.T == tSET {
+		return fetchStructDesc(t.V)
+	}
+	if t.T != tSTRUCT || t.Sd != nil {
+		return nil
+	}
+	sd, err := newStructDescAndPrefetch(t.RT)
+	if err != nil {
+		return err
+	}
+	t.Sd = sd
+	prefetchedTypes = append(prefetchedTypes, t)
 	return nil
 }
 
@@ -172,12 +188,31 @@ func newStructDesc(t reflect.Type) (*structDesc, error) {
 	eface := reflect.New(t).Interface()
 	d.initFunc, d.hasInitFunc = eface.(iInitDefault)
 
-	f, ok := t.FieldByName("_unknownFields")
-	if ok && f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.Uint8 {
-		d.hasUnknownFields = true
-		d.unknownFieldsOffset = f.Offset
-	}
+	d.unknownFieldsOffset, d.hasUnknownFields = unknownFieldsOffset(t)
 	return d, nil
+}
+
+// unknownFieldsOffset returns the byte offset of _unknownFields in t.
+// For embedded structs, it adds each struct offset and ignores pointer embeds.
+func unknownFieldsOffset(t reflect.Type) (uintptr, bool) {
+	f, ok := t.FieldByName("_unknownFields")
+	if !ok || f.Type.Kind() != reflect.Slice || f.Type.Elem().Kind() != reflect.Uint8 {
+		return 0, false
+	}
+	off := f.Offset
+	for _, i := range f.Index[:len(f.Index)-1] {
+		ef := t.Field(i)
+		if ef.Type.Kind() != reflect.Struct {
+			return 0, false
+		}
+		off += ef.Offset
+		t = ef.Type
+	}
+	return off, true
+}
+
+func (d *structDesc) Name() string {
+	return d.rt.String()
 }
 
 func (d *structDesc) GetField(fid uint16) *tField {
@@ -229,10 +264,10 @@ type tField struct {
 	Offset uintptr
 	Type   *tType
 
-	Opts    defs.Options
 	Spec    defs.Requiredness
 	Default unsafe.Pointer
 
+	NoCopy             bool
 	CanSkipEncodeIfNil bool
 	CanSkipIfDefault   bool
 }
@@ -243,6 +278,8 @@ var containerTypes = [256]bool{
 	tSET:  true,
 }
 
+// typeToSize maps wire types to their fixed byte sizes.
+// Do not add internal types like tENUM, because skipValue indexes it with wire types.
 var typeToSize = [256]int8{
 	tBOOL:   1,
 	tBYTE:   1,
@@ -250,7 +287,6 @@ var typeToSize = [256]int8{
 	tI16:    2,
 	tI32:    4,
 	tI64:    8,
-	tENUM:   4,
 }
 
 // EncodedSize returns encoded size of the field, -1 if can not be determined.
@@ -271,11 +307,15 @@ func (f *tField) fromDefsField(x defs.Field) {
 	f.ID = x.ID
 	f.Offset = uintptr(x.F)
 	f.Type = newTType(x.Type)
-	f.Opts = x.Opts
 	f.Spec = x.Spec
 
 	t := f.Type
 
+	f.NoCopy = (x.Opts & defs.NoCopy) != 0
+	if f.NoCopy && f.Type.WT != tSTRING {
+		// never goes here, defs will check the tag
+		panic("[BUG] nocopy on non-STRING type")
+	}
 	// for map or slice, t.IsPointer() is false,
 	// but we can consider the types as pointer as per lang spec
 	// for defs.T_binary, actually it's []byte, like tLIST

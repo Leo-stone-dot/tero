@@ -20,27 +20,20 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"reflect"
 	"sync"
 	"unsafe"
-
-	"github.com/cloudwego/frugal/internal/defs"
-	"github.com/cloudwego/gopkg/protocol/thrift"
-)
-
-var (
-	zerob   = make([]byte, 0)
-	zerostr = ""
-
-	// for slice, Data should points to zerobase var in `runtime`
-	// so that it can represent as []type{} instead of []type(nil)
-	zeroSliceHeader = *(*sliceHeader)(unsafe.Pointer(&zerob))
-
-	// for string, all fields should be zero
-	zeroStrHeader = *(*stringHeader)(unsafe.Pointer(&zerostr))
 )
 
 const maxDepthLimit = 1023
+
+// sizeOverflows reports whether n * size overflows int (for non-negative n and size).
+func sizeOverflows(n, size int) bool {
+	hi, lo := bits.Mul(uint(n), uint(size))
+	return hi != 0 || lo > math.MaxInt
+}
 
 var decoderPool = sync.Pool{
 	New: func() interface{} {
@@ -59,27 +52,29 @@ type tDecoder struct {
 
 func (d *tDecoder) MallocBytes(n, align int) unsafe.Pointer {
 	if n > defaultDecoderMemSize/8 {
-		b := make([]byte, n)
-		return unsafe.Pointer(unsafe.SliceData(b))
+		return unsafe.Pointer(unsafe.SliceData(make([]byte, n)))
 	}
-	return d.s.Malloc(n, align)
+	return d.s.Malloc(n, align) // only for noscan objects like string.Data, []int etc...
 }
 
-func (d *tDecoder) MallocType(rt reflect.Type, count int) unsafe.Pointer {
-	if count == 1 {
-		return unsafe.Pointer(reflect.New(rt).Pointer())
+func (d *tDecoder) mallocOne(t *tType) unsafe.Pointer {
+	if t.HasPointers {
+		return reflect.New(t.RT).UnsafePointer()
 	}
-	return unsafe.Pointer(reflect.MakeSlice(reflect.SliceOf(rt), count, count).Pointer())
+	return d.MallocBytes(t.Size, t.Align)
+}
+
+func (d *tDecoder) mallocArray(t *tType, count int) unsafe.Pointer {
+	if t.HasPointers {
+		return reflect.MakeSlice(t.SliceRT, count, count).UnsafePointer()
+	}
+	return d.MallocBytes(count*t.Size, t.Align)
 }
 
 func (d *tDecoder) mallocIfPointer(t *tType, p unsafe.Pointer) (ret unsafe.Pointer) {
 	if t.IsPointer {
 		// we need to malloc the type first before assigning a value to it
-		if t.V.MallocAbiType != 0 {
-			ret = d.MallocType(t.V.RT, 1)
-		} else {
-			ret = d.MallocBytes(t.V.Size, t.V.Align)
-		}
+		ret = d.mallocOne(t.V)
 		*(*unsafe.Pointer)(p) = ret // *p = new(type)
 		return
 	}
@@ -108,23 +103,24 @@ func (d *tDecoder) Decode(b []byte, base unsafe.Pointer, sd *structDesc, maxdept
 
 	i := 0
 	for {
-		if i >= len(b) {
-			return i, io.ErrUnexpectedEOF
+		// use uint so the compiler can skip bounds checks on b[i]
+		if uint(i) >= uint(len(b)) {
+			goto shortBuffer
 		}
 		tp := ttype(b[i])
 		i++
 		if tp == tSTOP {
 			break
 		}
-		if i+2 > len(b) {
-			return i, io.ErrUnexpectedEOF
+		if uint(len(b)-i) < fieldHeaderLen-1 {
+			goto shortBuffer
 		}
 		fid := binary.BigEndian.Uint16(b[i:])
 		i += 2
 
 		f := sd.GetField(fid)
-		if f == nil {
-			n, err := thrift.Binary.Skip(b[i:], thrift.TType(tp))
+		if f == nil || f.Type.WT != tp {
+			n, err := skipValue(b[i:], tp, maxSkipDepth)
 			if err != nil {
 				return i, fmt.Errorf("skip unknown field %d of struct %s err: %w", fid, sd.rt.String(), err)
 			}
@@ -134,19 +130,25 @@ func (d *tDecoder) Decode(b []byte, base unsafe.Pointer, sd *structDesc, maxdept
 			i += n
 			continue
 		}
-		t := f.Type
-		if t.WT != tp {
-			return i, newTypeMismatch(t.WT, tp)
-		}
 		p := unsafe.Add(base, f.Offset) // pointer to the field
-		p = d.mallocIfPointer(t, p)
+
+		t := f.Type
 		if t.FixedSize > 0 {
-			if i+t.FixedSize > len(b) {
-				return i, io.ErrUnexpectedEOF
+			// check before mallocIfPointer because d.s does not zero memory
+			if t.FixedSize > len(b)-i {
+				goto shortBuffer
 			}
+			p = d.mallocIfPointer(t, p)
 			i += decodeFixedSizeTypes(t.T, b[i:], p)
 		} else {
-			n, err := d.decodeType(t, b[i:], p, maxdepth-1)
+			p = d.mallocIfPointer(t, p)
+			var n int
+			var err error
+			if f.NoCopy {
+				n, err = decodeStringNoCopy(t, b[i:], p)
+			} else {
+				n, err = d.decodeType(t, b[i:], p, maxdepth-1)
+			}
 			if err != nil {
 				return i, fmt.Errorf("decode field %d of struct %s err: %w", fid, sd.rt.String(), err)
 			}
@@ -165,12 +167,19 @@ func (d *tDecoder) Decode(b []byte, base unsafe.Pointer, sd *structDesc, maxdept
 		*(*[]byte)(unsafe.Add(base, sd.unknownFieldsOffset)) = ufs.Copy(b)
 	}
 	return i, nil
+
+	// share one return so Decode stays within the 15 returns*defers limit for open-coded defers
+shortBuffer:
+	return i, io.ErrShortBuffer
 }
 
 func decodeFixedSizeTypes(t ttype, b []byte, p unsafe.Pointer) int {
 	switch t {
-	case tBOOL, tBYTE:
-		*(*byte)(p) = b[0] // XXX: for tBOOL 1->true, 2->true/false
+	case tBOOL:
+		*(*bool)(p) = b[0] == 1
+		return 1
+	case tBYTE:
+		*(*byte)(p) = b[0]
 		return 1
 	case tDOUBLE, tI64:
 		*(*uint64)(p) = binary.BigEndian.Uint64(b)
@@ -189,62 +198,107 @@ func decodeFixedSizeTypes(t ttype, b []byte, p unsafe.Pointer) int {
 	}
 }
 
+// minWireSize is the minimum number of bytes a value of a given wire type takes
+// in Thrift binary encoding. It is used while decoding to reject corrupted
+// container/string lengths that can not possibly fit in the remaining buffer,
+// before allocating memory for them.
+var minWireSize = [256]int8{
+	tBOOL:   1,
+	tBYTE:   1,
+	tI16:    2,
+	tI32:    4,
+	tI64:    8,
+	tDOUBLE: 8,
+	tSTRING: 4, // length header only, content may be empty
+	tSTRUCT: 1, // tSTOP only
+	tMAP:    6, // header only, may hold zero entries
+	tSET:    5, // header only, may hold zero elements
+	tLIST:   5, // header only, may hold zero elements
+}
+
+func decodeStringNoCopy(t *tType, b []byte, p unsafe.Pointer) (i int, err error) {
+	if len(b) < strHeaderLen {
+		return 0, io.ErrShortBuffer
+	}
+	l := int(int32(binary.BigEndian.Uint32(b)))
+	if l < 0 {
+		err = errNegativeSize
+		return
+	}
+	i += 4
+	if l == 0 {
+		if t.IsBinary {
+			*(*[]byte)(p) = []byte{}
+		} else {
+			*(*string)(p) = ""
+		}
+		return
+	}
+
+	if l > len(b)-i {
+		return i, newSizeExceedsBufferException(l, len(b)-i)
+	}
+
+	if t.IsBinary {
+		*(*[]byte)(p) = unsafe.Slice(&b[i], l)
+	} else {
+		*(*string)(p) = unsafe.String(&b[i], l)
+	}
+	i += l
+	return
+}
+
 func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int) (int, error) {
 	if maxdepth == 0 {
 		return 0, errDepthLimitExceeded
 	}
 	if t.FixedSize > 0 {
-		if t.FixedSize > len(b) {
-			return 0, io.ErrUnexpectedEOF
+		if len(b) < t.FixedSize {
+			return 0, io.ErrShortBuffer
 		}
 		return decodeFixedSizeTypes(t.T, b, p), nil
 	}
 	switch t.T {
 	case tSTRING:
-		if len(b) < 4 {
-			return 0, io.ErrUnexpectedEOF
+		if len(b) < strHeaderLen {
+			return 0, io.ErrShortBuffer
 		}
 		l := int(int32(binary.BigEndian.Uint32(b)))
 		if l < 0 {
 			return 0, errNegativeSize
 		}
 		i := 4
-		if i+l > len(b) {
-			return 0, io.ErrUnexpectedEOF
-		}
 		if l == 0 {
-			if t.Tag == defs.T_binary {
-				*(*sliceHeader)(p) = zeroSliceHeader
+			if t.IsBinary {
+				*(*[]byte)(p) = []byte{}
 			} else {
-				*(*stringHeader)(p) = zeroStrHeader
+				*(*string)(p) = ""
 			}
 			return i, nil
 		}
-		x := d.MallocBytes(l, 1)
-		if t.Tag == defs.T_binary {
-			h := (*sliceHeader)(p)
-			h.Data = uintptr(x)
-			h.Len = l
-			h.Cap = l
-		} else { //  convert to str
-			h := (*stringHeader)(p)
-			h.Data = uintptr(x)
-			h.Len = l
+
+		if l > len(b)-i {
+			return i, newSizeExceedsBufferException(l, len(b)-i)
 		}
-		copyn(x, b[i:], l)
+
+		x := d.MallocBytes(l, 1)
+		if t.IsBinary {
+			*(*[]byte)(p) = unsafe.Slice((*byte)(x), l)
+		} else {
+			*(*string)(p) = unsafe.String((*byte)(x), l)
+		}
+		copy(unsafe.Slice((*byte)(x), l), b[i:])
 		i += l
 		return i, nil
+
 	case tMAP:
 		// map header
-		if len(b) < 6 {
-			return 0, io.ErrUnexpectedEOF
+		if len(b) < mapHeaderLen {
+			return 0, io.ErrShortBuffer
 		}
 		t0, t1, l := ttype(b[0]), ttype(b[1]), int(int32(binary.BigEndian.Uint32(b[2:])))
 		if l < 0 {
 			return 0, errNegativeSize
-		}
-		if l > (len(b)-6)/2 {
-			return 0, io.ErrUnexpectedEOF
 		}
 
 		// check types
@@ -252,6 +306,17 @@ func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int
 		vt := t.V
 		if t0 != kt.WT || t1 != vt.WT {
 			return 0, newTypeMismatchKV(kt.WT, vt.WT, t0, t1)
+		}
+
+		// reject corrupted lengths before allocating the map: every entry needs
+		// at least minWireSize[key]+minWireSize[value] bytes, so l entries can
+		// not fit if they exceed the remaining buffer. likely data is broken.
+		if remain := len(b) - mapHeaderLen; l > remain/(int(minWireSize[kt.WT])+int(minWireSize[vt.WT])) {
+			return mapHeaderLen, newSizeExceedsBufferException(l, remain)
+		}
+		if kt.IsPointer && sizeOverflows(l, kt.V.Size) ||
+			vt.IsPointer && sizeOverflows(l, vt.V.Size) {
+			return mapHeaderLen, errSizeOverflow
 		}
 
 		// decode map
@@ -266,7 +331,6 @@ func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int
 		kp := tmp.kp
 		vp := tmp.vp
 		m := reflect.MakeMapWithSize(t.RT, l)
-		*((*uintptr)(p)) = m.Pointer() // p = make(t.RT, l)
 
 		// pre-allocate space for keys and values if they're pointers
 		// like
@@ -275,54 +339,57 @@ func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int
 		// kp = new(type), decode(b, kp)
 		var sliceK unsafe.Pointer
 		if kt.IsPointer && l > 0 {
-			sliceK = d.MallocType(kt.V.RT, l)
+			sliceK = d.mallocArray(kt.V, l)
 		}
 		var sliceV unsafe.Pointer
 		if vt.IsPointer && l > 0 {
-			sliceV = d.MallocType(vt.V.RT, l)
+			sliceV = d.mallocArray(vt.V, l)
 		}
 
 		var n int
 		var err error
 		i := 6
 		for j := 0; j < l; j++ {
-			p = kp
-			if kt.IsPointer { // p = &sliceK[j]
+			tmp := kp
+			if kt.IsPointer { // tmp = &sliceK[j]
 				if j != 0 {
 					sliceK = unsafe.Add(sliceK, kt.V.Size) // next
 				}
-				*(*unsafe.Pointer)(p) = sliceK
-				p = sliceK
+				*(*unsafe.Pointer)(tmp) = sliceK
+				tmp = sliceK
 			}
 			if kt.FixedSize > 0 {
-				if i+kt.FixedSize > len(b) {
-					err = io.ErrUnexpectedEOF
+				if len(b)-i < kt.FixedSize {
+					err = io.ErrShortBuffer
 					break
 				}
-				i += decodeFixedSizeTypes(kt.T, b[i:], p)
+				i += decodeFixedSizeTypes(kt.T, b[i:], tmp)
 			} else {
-				if n, err = d.decodeType(kt, b[i:], p, maxdepth-1); err != nil {
+				if n, err = d.decodeType(kt, b[i:], tmp, maxdepth-1); err != nil {
 					break
 				} else {
 					i += n
 				}
 			}
-			p = vp
-			if vt.IsPointer { // p = &sliceV[j]
+			tmp = vp
+			if vt.IsPointer { // tmp = &sliceV[j]
 				if j != 0 { // next
 					sliceV = unsafe.Add(sliceV, vt.V.Size)
 				}
-				*(*unsafe.Pointer)(p) = sliceV
-				p = sliceV
+				*(*unsafe.Pointer)(tmp) = sliceV
+				tmp = sliceV
+			} else if vt.T == tSTRUCT {
+				// v is reused from pool and Decode only updates fields present in b
+				v.SetZero()
 			}
 			if vt.FixedSize > 0 {
-				if i+vt.FixedSize > len(b) {
-					err = io.ErrUnexpectedEOF
+				if len(b)-i < vt.FixedSize {
+					err = io.ErrShortBuffer
 					break
 				}
-				i += decodeFixedSizeTypes(vt.T, b[i:], p)
+				i += decodeFixedSizeTypes(vt.T, b[i:], tmp)
 			} else {
-				if n, err = d.decodeType(vt, b[i:], p, maxdepth-1); err != nil {
+				if n, err = d.decodeType(vt, b[i:], tmp, maxdepth-1); err != nil {
 					break
 				} else {
 					i += n
@@ -330,19 +397,22 @@ func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int
 			}
 			m.SetMapIndex(k, v)
 		}
-		t.MapTmpVarsPool.Put(tmp) // no defer, it may be in hot path
+
+		if err == nil {
+			// update map field
+			*(*unsafe.Pointer)(p) = m.UnsafePointer()
+		}
+		t.MapTmpVarsPool.Put(tmp) // not using defer for better performance
 		return i, err
+
 	case tLIST, tSET: // NOTE: for tSET, it may be map in the future
 		// list header
-		if len(b) < 5 {
-			return 0, io.ErrUnexpectedEOF
+		if len(b) < listHeaderLen {
+			return 0, io.ErrShortBuffer
 		}
 		tp, l := ttype(b[0]), int(int32(binary.BigEndian.Uint32(b[1:])))
 		if l < 0 {
 			return 0, errNegativeSize
-		}
-		if l > len(b)-5 {
-			return 0, io.ErrUnexpectedEOF
 		}
 		// check types
 		et := t.V
@@ -354,25 +424,35 @@ func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int
 
 		// decode list
 		h := (*sliceHeader)(p) // update the slice field
-		h.Data = 0
-		h.Len = l
-		h.Cap = l
 		if l <= 0 {
-			*(*sliceHeader)(p) = zeroSliceHeader
+			h.Zero()
 			return i, nil
 		}
-		var x unsafe.Pointer
-		if et.MallocAbiType != 0 {
-			x = d.MallocType(et.RT, l)
-		} else {
-			x = d.MallocBytes(l*et.Size, et.Align)
+
+		// reject corrupted lengths before allocating the slice: every element
+		// needs at least minWireSize[et] bytes, so l elements can not fit if
+		// they exceed the remaining buffer. likely the data is broken.
+		if remain := len(b) - i; l > remain/int(minWireSize[et.WT]) {
+			return i, newSizeExceedsBufferException(l, remain)
 		}
-		h.Data = uintptr(x)
+		if sizeOverflows(l, et.Size) ||
+			et.IsPointer && sizeOverflows(l, et.V.Size) {
+			return i, errSizeOverflow
+		}
+
+		x := d.mallocArray(et, l) // malloc for slice. make([]Type, l, l)
+		h.Data = x
+		h.Len = l
+		h.Cap = l
 
 		// pre-allocate space for elements if they're pointers
+		// like
+		// v[i] = &sliceData[i]
+		// instead of
+		// v[i] = new(type)
 		var sliceData unsafe.Pointer
 		if et.IsPointer {
-			sliceData = d.MallocType(et.V.RT, l)
+			sliceData = d.mallocArray(et.V, l)
 		}
 
 		p = x // point to the 1st element, and then decode one by one
@@ -392,9 +472,6 @@ func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int
 			}
 
 			if et.FixedSize > 0 {
-				if i+et.FixedSize > len(b) {
-					return i, io.ErrUnexpectedEOF
-				}
 				i += decodeFixedSizeTypes(et.T, b[i:], vp)
 			} else {
 				n, err := d.decodeType(et, b[i:], vp, maxdepth-1)
@@ -405,6 +482,7 @@ func (d *tDecoder) decodeType(t *tType, b []byte, p unsafe.Pointer, maxdepth int
 			}
 		}
 		return i, nil
+
 	case tSTRUCT:
 		if t.Sd.hasInitFunc {
 			f := t.Sd.initFunc // copy on write, reuse itab of iface

@@ -29,6 +29,11 @@ const (
 // Option is the property setter function for opts.Options.
 type Option func(*opts.Options)
 
+// NoJIT disables JIT compilation when v is true and falls back to the reflect implementation.
+func NoJIT(v bool) {
+	setNoJIT(v)
+}
+
 // WithMaxInlineDepth sets the maximum inlining depth for the JIT compiler.
 //
 // Increasing of this option makes the compiler inline more aggressively, which

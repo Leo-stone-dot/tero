@@ -40,7 +40,7 @@ func checkUnique(kind int64, ptr uintptr, n int64) bool {
 	if n <= 1 {
 		return false
 	}
-	base := unsafe.Pointer(ptr)
+	base := jitPtr(ptr)
 	switch kind {
 	case uniqueKindBool:
 		if n > 2 {

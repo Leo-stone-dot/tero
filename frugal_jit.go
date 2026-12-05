@@ -22,18 +22,27 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/cloudwego/frugal/internal/jit/codec"
 	"github.com/cloudwego/frugal/internal/opts"
 	"github.com/cloudwego/gopkg/protocol/thrift"
 )
 
-var nojit bool
+var nojit atomic.Bool
 
 func init() {
 	if v, err := strconv.ParseBool(os.Getenv("FRUGAL_NO_JIT")); err == nil {
-		nojit = v
+		nojit.Store(v)
 	}
+}
+
+func isNoJIT() bool {
+	return nojit.Load()
+}
+
+func setNoJIT(v bool) {
+	nojit.Store(v)
 }
 
 func jitEncodedSize(val interface{}) int {
@@ -51,7 +60,7 @@ func jitDecodeObject(buf []byte, val interface{}) (int, error) {
 // Pretouch compiles vt ahead-of-time to avoid JIT compilation on-the-fly, in
 // order to reduce the first-hit latency.
 func Pretouch(vt reflect.Type, options ...Option) error {
-	if nojit || vt == nil {
+	if isNoJIT() || vt == nil {
 		return nil
 	}
 	o := opts.GetDefaultOptions()

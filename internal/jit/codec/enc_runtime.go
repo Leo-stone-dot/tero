@@ -162,6 +162,16 @@ func PretouchEncoder(vt reflect.Type, o opts.Options) (map[reflect.Type]struct{}
 	return defers, err
 }
 
+// jitPtr converts a valid Go heap/slice pointer returned as a uintptr from
+// the Leaf-Frame JIT register context back into unsafe.Pointer without
+// tripping -d=checkptr=2 provenance tracking across the asm boundary.
+//
+//go:nocheckptr
+//go:noinline
+func jitPtr(p uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
+}
+
 // EncodedSize measures the Thrift Binary encoded size of val.
 func EncodedSize(val interface{}) int {
 	typKey, data := efaceParts(val)
@@ -298,7 +308,7 @@ func runEncode(prog *encProg, buf []byte, w thrift.NocopyWriter, wp uintptr) (in
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 		case vm.ExitWriteNoCopy:
 			n := int(ctx.Arg1)
-			src := unsafe.Slice((*byte)(unsafe.Pointer(ctx.Arg2)), n)
+			src := unsafe.Slice((*byte)(jitPtr(ctx.Arg2)), n)
 			if err := w.WriteDirect(src, int(ctx.BufLen)-int(ctx.Pos)-n); err != nil {
 				return int(ctx.Pos), err
 			}
@@ -306,7 +316,7 @@ func runEncode(prog *encProg, buf []byte, w thrift.NocopyWriter, wp uintptr) (in
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 		case vm.ExitMeasureMap:
 			md := prog.maps[ctx.Arg0]
-			sz, err := measureMap(md, unsafe.Pointer(ctx.WP))
+			sz, err := measureMap(md, jitPtr(ctx.WP))
 			if err != nil {
 				return int(ctx.Pos), err
 			}
@@ -314,7 +324,7 @@ func runEncode(prog *encProg, buf []byte, w thrift.NocopyWriter, wp uintptr) (in
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 		case vm.ExitEncodeMap:
 			md := prog.maps[ctx.Arg0]
-			written, err := encodeMap(md, buf[ctx.Pos:], w, unsafe.Pointer(ctx.WP))
+			written, err := encodeMap(md, buf[ctx.Pos:], w, jitPtr(ctx.WP))
 			if err != nil {
 				return int(ctx.Pos), err
 			}

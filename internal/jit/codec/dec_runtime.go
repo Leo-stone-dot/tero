@@ -211,10 +211,14 @@ func (b *decCtxBuf) getChild(depth int) *decCtxBuf {
 }
 
 func (b *decCtxBuf) releaseObjs(objs []unsafe.Pointer) {
-	clear(objs)
+	for i := range objs {
+		objs[i] = nil
+	}
 	if cap(objs) > inlineObjsCap {
 		if b.objs == nil {
-			clear(b.inlineObjs[:])
+			for i := range b.inlineObjs {
+				b.inlineObjs[i] = nil
+			}
 		}
 		if cap(objs) <= maxPooledObjsCap {
 			b.objs = objs[:0]

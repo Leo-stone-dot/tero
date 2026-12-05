@@ -19,22 +19,9 @@ package reflect
 import (
 	"fmt"
 	"reflect"
-	"runtime"
 	"sync"
 	"unsafe"
 )
-
-// copyn copies n bytes from src to dst addr.
-// it mainly used by decoder of tSTRING
-func copyn(dst unsafe.Pointer, src []byte, n int) {
-	var b []byte
-	hdr := (*sliceHeader)(unsafe.Pointer(&b))
-	hdr.Data = uintptr(dst)
-	hdr.Cap = n
-	hdr.Len = n
-	copy(b, src)
-	runtime.KeepAlive(dst)
-}
 
 // only be used when NewRequiredFieldNotSetException
 func lookupFieldName(rt reflect.Type, offset uintptr) string {
@@ -50,37 +37,27 @@ func lookupFieldName(rt reflect.Type, offset uintptr) string {
 	return "unknown"
 }
 
+func withFieldErr(err error, sd *structDesc, f *tField) error {
+	return fmt.Errorf("%q field %d err: %w", sd.Name(), f.ID, err)
+}
+
 func checkUniqueness(t *tType, h *sliceHeader) error {
 	var uniq bool
 	switch t.T {
 	case tBOOL:
-		var vv []bool
-		*(*sliceHeader)(unsafe.Pointer(&vv)) = *h
-		uniq = checkUniquenessBool(vv)
+		uniq = checkUnique(unsafe.Slice((*bool)(h.Data), h.Len))
 	case tI08:
-		var vv []int8
-		*(*sliceHeader)(unsafe.Pointer(&vv)) = *h
-		uniq = checkUniquenessInt8(vv)
+		uniq = checkUnique(unsafe.Slice((*int8)(h.Data), h.Len))
 	case tI16:
-		var vv []int16
-		*(*sliceHeader)(unsafe.Pointer(&vv)) = *h
-		uniq = checkUniquenessInt16(vv)
+		uniq = checkUnique(unsafe.Slice((*int16)(h.Data), h.Len))
 	case tI32:
-		var vv []int32
-		*(*sliceHeader)(unsafe.Pointer(&vv)) = *h
-		uniq = checkUniquenessInt32(vv)
+		uniq = checkUnique(unsafe.Slice((*int32)(h.Data), h.Len))
 	case tI64, tENUM:
-		var vv []int64
-		*(*sliceHeader)(unsafe.Pointer(&vv)) = *h
-		uniq = checkUniquenessInt64(vv)
+		uniq = checkUnique(unsafe.Slice((*int64)(h.Data), h.Len))
 	case tDOUBLE:
-		var vv []float64
-		*(*sliceHeader)(unsafe.Pointer(&vv)) = *h
-		uniq = checkUniquenessFloat64(vv)
+		uniq = checkUnique(unsafe.Slice((*float64)(h.Data), h.Len))
 	case tSTRING:
-		var ss []string
-		*(*sliceHeader)(unsafe.Pointer(&ss)) = *h
-		uniq = checkUniquenessString(ss)
+		uniq = checkUnique(unsafe.Slice((*string)(h.Data), h.Len))
 	default: // tSTRUCT?
 		// NOTE: tSTRUCT is not always comparable, and it's not common for set
 		return nil
@@ -91,83 +68,9 @@ func checkUniqueness(t *tType, h *sliceHeader) error {
 	return nil
 }
 
-// XXX: checkUniqueness funcs use generics when we start to use newer go versions.
-func checkUniquenessBool(vv []bool) bool {
-	l := len(vv)
-	for i := 0; i < l; i++ {
-		for j := i + 1; j < l; j++ {
-			if vv[i] == vv[j] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func checkUniquenessInt8(vv []int8) bool {
-	l := len(vv)
-	for i := 0; i < l; i++ {
-		for j := i + 1; j < l; j++ {
-			if vv[i] == vv[j] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func checkUniquenessInt16(vv []int16) bool {
-	l := len(vv)
-	for i := 0; i < l; i++ {
-		for j := i + 1; j < l; j++ {
-			if vv[i] == vv[j] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func checkUniquenessInt32(vv []int32) bool {
-	l := len(vv)
-	for i := 0; i < l; i++ {
-		for j := i + 1; j < l; j++ {
-			if vv[i] == vv[j] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func checkUniquenessInt64(vv []int64) bool {
-	l := len(vv)
-	for i := 0; i < l; i++ {
-		for j := i + 1; j < l; j++ {
-			if vv[i] == vv[j] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func checkUniquenessFloat64(vv []float64) bool {
-	l := len(vv)
-	for i := 0; i < l; i++ {
-		for j := i + 1; j < l; j++ {
-			if vv[i] == vv[j] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func checkUniquenessString(vv []string) bool {
-	l := len(vv)
-	for i := 0; i < l; i++ {
-		for j := i + 1; j < l; j++ {
+func checkUnique[T comparable](vv []T) bool {
+	for i := range vv {
+		for j := i + 1; j < len(vv); j++ {
 			if vv[i] == vv[j] {
 				return false
 			}
@@ -192,18 +95,41 @@ func initOrGetMapTmpVarsPool(t *tType) *sync.Pool {
 		New: func() interface{} {
 			m := &tmpMapVars{}
 			m.k = reflect.New(t.K.RT)
-			m.kp = rvUnsafePointer(m.k)
+			m.kp = m.k.UnsafePointer()
 			m.k = m.k.Elem() // make m.k addressable with type t.K.RT
 			m.v = reflect.New(t.V.RT)
-			m.vp = rvUnsafePointer(m.v)
+			m.vp = m.v.UnsafePointer()
 			m.v = m.v.Elem() // make m.v addressable with type t.V.RT
 			return m
 		},
 	}
 }
 
-// rvUnsafePointer backports rv.UnsafePointer for go1.17
-// TODO: remove this func and use rv.UnsafePointer() directly when >= go1.18
-func rvUnsafePointer(rv reflect.Value) unsafe.Pointer {
-	return unsafe.Pointer(rv.Pointer())
+func appendUint16(b []byte, v uint16) []byte {
+	return append(b,
+		byte(v>>8),
+		byte(v),
+	)
+}
+
+func appendUint32(b []byte, v uint32) []byte {
+	return append(b,
+		byte(v>>24),
+		byte(v>>16),
+		byte(v>>8),
+		byte(v),
+	)
+}
+
+func appendUint64(b []byte, v uint64) []byte {
+	return append(b,
+		byte(v>>56),
+		byte(v>>48),
+		byte(v>>40),
+		byte(v>>32),
+		byte(v>>24),
+		byte(v>>16),
+		byte(v>>8),
+		byte(v),
+	)
 }
