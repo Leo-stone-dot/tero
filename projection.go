@@ -44,15 +44,19 @@ var (
 	errProjInvalidType = errors.New("frugal: invalid Thrift wire type")
 )
 
-// FieldMask specifies which top-level Thrift field IDs to extract during
-// DecodeProjected. A FieldMask is immutable once created and safe for
-// concurrent reuse across goroutines.
+// FieldMask specifies which Thrift field IDs to extract during DecodeProjected.
+// It supports optional nested struct projection via WithSubMask and selective
+// map[string]string key extraction via WithMapKeys. A FieldMask is immutable
+// once created and safe for concurrent reuse across goroutines.
 type FieldMask struct {
 	ids       []uint16
-	fastBits  uint64            // bitmask for field IDs 0..63
-	extraSet  map[uint16]struct{} // field IDs >= 64
-	noCopy    bool              // zero-copy strings/[]byte referencing buf directly
-	earlyExit bool              // stop scanning as soon as all masked fields are decoded
+	fastBits  uint64                // bitmask for field IDs 0..63
+	extraSet  map[uint16]struct{}   // field IDs >= 64
+	subMasks  map[uint16]*FieldMask // optional nested struct masks (nil when unused)
+	mapKeys   map[uint16][]string   // optional map[string]string key filters (nil when unused)
+	noCopy    bool                  // zero-copy strings/[]byte referencing buf directly
+	earlyExit bool                  // stop scanning as soon as all masked fields are decoded
+	hasNested bool                  // true when subMasks or mapKeys is configured
 }
 
 // MaskOption configures a FieldMask.
@@ -71,6 +75,71 @@ func WithFullFrameScan() MaskOption {
 	return func(m *FieldMask) { m.earlyExit = false }
 }
 
+// WithSubMask attaches a nested FieldMask to struct field fieldID, enabling
+// recursive projection and early exit inside nested structs. It automatically
+// includes fieldID in the parent FieldMask.
+func WithSubMask(fieldID uint16, sub *FieldMask) MaskOption {
+	return func(m *FieldMask) {
+		m.addFieldID(fieldID)
+		if sub != nil {
+			if m.subMasks == nil {
+				m.subMasks = make(map[uint16]*FieldMask)
+			}
+			m.subMasks[fieldID] = sub
+			m.hasNested = true
+		}
+	}
+}
+
+// WithMapKeys configures selective key extraction for a map[string]string
+// field with the given fieldID, skipping unselected map entries in O(1)
+// without allocating. It automatically includes fieldID in the parent FieldMask.
+func WithMapKeys(fieldID uint16, keys ...string) MaskOption {
+	return func(m *FieldMask) {
+		m.addFieldID(fieldID)
+		if m.mapKeys == nil {
+			m.mapKeys = make(map[uint16][]string)
+		}
+		dedup := m.mapKeys[fieldID]
+		if dedup == nil {
+			dedup = make([]string, 0, len(keys))
+		}
+		for _, k := range keys {
+			found := false
+			for _, existing := range dedup {
+				if existing == k {
+					found = true
+					break
+				}
+			}
+			if !found {
+				dedup = append(dedup, k)
+			}
+		}
+		m.mapKeys[fieldID] = dedup
+		m.hasNested = true
+	}
+}
+
+func (m *FieldMask) addFieldID(id uint16) {
+	if id < projMaxFastID {
+		bit := uint64(1) << id
+		if m.fastBits&bit != 0 {
+			return
+		}
+		m.fastBits |= bit
+		m.ids = append(m.ids, id)
+		return
+	}
+	if m.extraSet == nil {
+		m.extraSet = make(map[uint16]struct{})
+	} else if _, dup := m.extraSet[id]; dup {
+		return
+	}
+	m.extraSet[id] = struct{}{}
+	m.ids = append(m.ids, id)
+}
+
 // NewFieldMask builds a reusable FieldMask for the given Thrift field IDs.
 // By default, zero-copy slicing and early-exit scanning are enabled for
 // maximum speed and 0 allocs/op on scalar/string/binary fields.
@@ -79,21 +148,8 @@ func NewFieldMask(fieldIDs []uint16, opts ...MaskOption) *FieldMask {
 		noCopy:    true,
 		earlyExit: true,
 	}
-	seen := make(map[uint16]struct{}, len(fieldIDs))
 	for _, id := range fieldIDs {
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		m.ids = append(m.ids, id)
-		if id < projMaxFastID {
-			m.fastBits |= uint64(1) << id
-		} else {
-			if m.extraSet == nil {
-				m.extraSet = make(map[uint16]struct{})
-			}
-			m.extraSet[id] = struct{}{}
-		}
+		m.addFieldID(id)
 	}
 	for _, fn := range opts {
 		fn(m)
@@ -101,17 +157,21 @@ func NewFieldMask(fieldIDs []uint16, opts ...MaskOption) *FieldMask {
 	return m
 }
 
+var projMapStrStrType = reflect.TypeOf((map[string]string)(nil))
+
 // projField is a pre-resolved descriptor for one struct field.
 type projField struct {
-	offset    uintptr
-	wireTag   defs.Tag
-	defTag    defs.Tag
-	elemTag   defs.Tag // for T_pointer: underlying tag
-	elemType  reflect.Type
-	isPtr     bool
-	isEnum    bool
-	isBinary  bool
-	present   bool
+	offset      uintptr
+	elemTypeKey uintptr
+	wireTag     defs.Tag
+	defTag      defs.Tag
+	elemTag     defs.Tag // for T_pointer: underlying tag
+	elemType    reflect.Type
+	isPtr       bool
+	isEnum      bool
+	isBinary    bool
+	isMapStrStr bool
+	present     bool
 }
 
 type projStructPlan struct {
@@ -157,55 +217,66 @@ func projGetPlanFast(k uintptr) (*projStructPlan, bool) {
 
 //go:noinline
 func projGetOrBuildPlan(ptrKey uintptr, val interface{}) (*projStructPlan, error) {
-	// Probe linear chain first before locking.
-	t := (*projCacheTable)(atomic.LoadPointer(&projCachePtr))
-	idx := uint32((ptrKey>>4)^(ptrKey>>14)) & t.mask
-	for i := uint32(0); i <= t.mask; i++ {
-		ek := atomic.LoadUintptr(&t.ents[idx].key)
-		if ek == ptrKey {
-			return (*projStructPlan)(t.ents[idx].val), nil
-		}
-		if ek == 0 {
-			break
-		}
-		idx = (idx + 1) & t.mask
+	if plan, ok := projProbePlan(ptrKey); ok {
+		return plan, nil
 	}
-
 	vt := reflect.TypeOf(val)
 	if vt == nil || vt.Kind() != reflect.Pointer || vt.Elem().Kind() != reflect.Struct {
 		return nil, errProjNilTarget
 	}
+	return projBuildAndCachePlan(ptrKey, vt.Elem())
+}
 
-	projCacheMu.Lock()
-	defer projCacheMu.Unlock()
+//go:noinline
+func projGetOrBuildPlanByType(typeKey uintptr, rt reflect.Type) (*projStructPlan, error) {
+	if plan, ok := projProbePlan(typeKey); ok {
+		return plan, nil
+	}
+	if rt == nil || rt.Kind() != reflect.Struct {
+		return nil, errProjNilTarget
+	}
+	return projBuildAndCachePlan(typeKey, rt)
+}
 
-	t = (*projCacheTable)(atomic.LoadPointer(&projCachePtr))
-	idx = uint32((ptrKey>>4)^(ptrKey>>14)) & t.mask
+func projProbePlan(key uintptr) (*projStructPlan, bool) {
+	t := (*projCacheTable)(atomic.LoadPointer(&projCachePtr))
+	idx := uint32((key>>4)^(key>>14)) & t.mask
 	for i := uint32(0); i <= t.mask; i++ {
 		ek := atomic.LoadUintptr(&t.ents[idx].key)
-		if ek == ptrKey {
-			return (*projStructPlan)(t.ents[idx].val), nil
+		if ek == key {
+			return (*projStructPlan)(t.ents[idx].val), true
 		}
 		if ek == 0 {
 			break
 		}
 		idx = (idx + 1) & t.mask
 	}
+	return nil, false
+}
 
-	fvs, err := defs.ResolveFields(vt.Elem())
+func projBuildAndCachePlan(cacheKey uintptr, rt reflect.Type) (*projStructPlan, error) {
+	projCacheMu.Lock()
+	defer projCacheMu.Unlock()
+
+	if plan, ok := projProbePlan(cacheKey); ok {
+		return plan, nil
+	}
+
+	fvs, err := defs.ResolveFields(rt)
 	if err != nil {
 		return nil, err
 	}
-	plan := &projStructPlan{rt: vt.Elem()}
+	plan := &projStructPlan{rt: rt}
 	for _, fv := range fvs {
 		pf := projField{
-			offset:   uintptr(fv.F),
-			wireTag:  fv.Type.Tag(),
-			defTag:   fv.Type.T,
-			isPtr:    fv.Type.T == defs.T_pointer,
-			isEnum:   fv.Type.IsEnum(),
-			isBinary: fv.Type.T == defs.T_binary || (fv.Type.T == defs.T_pointer && fv.Type.V.T == defs.T_binary),
-			present:  true,
+			offset:      uintptr(fv.F),
+			wireTag:     fv.Type.Tag(),
+			defTag:      fv.Type.T,
+			isPtr:       fv.Type.T == defs.T_pointer,
+			isEnum:      fv.Type.IsEnum(),
+			isBinary:    fv.Type.T == defs.T_binary || (fv.Type.T == defs.T_pointer && fv.Type.V.T == defs.T_binary),
+			isMapStrStr: fv.Type.T == defs.T_map && fv.Type.S == projMapStrStrType,
+			present:     true,
 		}
 		if pf.isPtr {
 			pf.elemTag = fv.Type.V.T
@@ -213,6 +284,9 @@ func projGetOrBuildPlan(ptrKey uintptr, val interface{}) (*projStructPlan, error
 		} else {
 			pf.elemTag = fv.Type.T
 			pf.elemType = fv.Type.S
+		}
+		if pf.elemType != nil {
+			pf.elemTypeKey = uintptr((*projEface)(unsafe.Pointer(&pf.elemType)).data)
 		}
 		if fv.ID < projMaxFastID {
 			plan.fast[fv.ID] = pf
@@ -224,6 +298,7 @@ func projGetOrBuildPlan(ptrKey uintptr, val interface{}) (*projStructPlan, error
 		}
 	}
 
+	t := (*projCacheTable)(atomic.LoadPointer(&projCachePtr))
 	if int(t.n+1)*2 > len(t.ents) {
 		nt := &projCacheTable{
 			mask: uint32(len(t.ents)*2 - 1),
@@ -234,10 +309,10 @@ func projGetOrBuildPlan(ptrKey uintptr, val interface{}) (*projStructPlan, error
 				projInsert(nt, ek, (*projStructPlan)(t.ents[i].val))
 			}
 		}
-		projInsert(nt, ptrKey, plan)
+		projInsert(nt, cacheKey, plan)
 		atomic.StorePointer(&projCachePtr, unsafe.Pointer(nt))
 	} else {
-		projInsert(t, ptrKey, plan)
+		projInsert(t, cacheKey, plan)
 	}
 	return plan, nil
 }
@@ -264,9 +339,10 @@ type projEface struct {
 	data unsafe.Pointer
 }
 
-// DecodeProjected deserializes only the top-level fields selected by mask from
-// buf into val (a non-nil pointer to a Thrift struct), skipping all unselected
-// fields with zero heap allocations.
+// DecodeProjected deserializes only the fields selected by mask (including
+// nested structs via WithSubMask and selective map[string]string keys via
+// WithMapKeys) from buf into val (a non-nil pointer to a Thrift struct),
+// skipping all unselected fields with zero heap allocations.
 //
 // By default, projected strings and binary slices may refer to buf. Keep buf
 // unchanged and out of reuse until those values are no longer used. Use
@@ -291,6 +367,10 @@ func DecodeProjected(buf []byte, val interface{}, mask *FieldMask) (int, error) 
 		if err != nil {
 			return 0, err
 		}
+	}
+
+	if mask.hasNested {
+		return decodeProjNested(buf, val, ef.data, plan, mask)
 	}
 
 	wantCount := len(mask.ids)
@@ -353,7 +433,7 @@ func DecodeProjected(buf []byte, val interface{}, mask *FieldMask) (int, error) 
 
 		// Decode the wanted field!
 		var err error
-		pos, err = decodeProjField(buf, pos, base, pf, mask.noCopy)
+		pos, err = decodeProjField(buf, pos, base, pf, mask.noCopy, projMaxDepth)
 		if err != nil {
 			return pos, err
 		}
@@ -406,7 +486,424 @@ func DecodeProjected(buf []byte, val interface{}, mask *FieldMask) (int, error) 
 	}
 }
 
-func decodeProjField(buf []byte, pos int, base unsafe.Pointer, pf *projField, noCopy bool) (int, error) {
+//go:noinline
+func decodeProjNested(buf []byte, val interface{}, base unsafe.Pointer, plan *projStructPlan, mask *FieldMask) (int, error) {
+	pos, err := decodeProjStruct(buf, 0, base, plan, mask, mask.earlyExit, mask.noCopy, projMaxDepth)
+	runtime.KeepAlive(val)
+	return pos, err
+}
+
+func decodeProjStruct(buf []byte, pos int, base unsafe.Pointer, plan *projStructPlan, mask *FieldMask, earlyExit bool, noCopy bool, depth int) (int, error) {
+	if depth <= 0 {
+		return pos, errProjDepthLimit
+	}
+	wantCount := len(mask.ids)
+	if wantCount == 0 && earlyExit {
+		return pos, nil
+	}
+
+	n := len(buf)
+	var seenFast uint64
+	var seenExtraBuf [8]uint16
+	seenExtraLen := 0
+	var seenExtraMap map[uint16]struct{}
+	found := 0
+
+	for {
+		if pos >= n {
+			return pos, io.ErrUnexpectedEOF
+		}
+		wireTag := defs.Tag(buf[pos])
+		if wireTag == 0 {
+			return pos + 1, nil
+		}
+		if pos+3 > n {
+			return pos, io.ErrUnexpectedEOF
+		}
+		fid := binary.BigEndian.Uint16(buf[pos+1:])
+		pos += 3
+
+		// Check if fid is in mask.
+		var wanted bool
+		var pf *projField
+		if fid < projMaxFastID {
+			if (mask.fastBits & (uint64(1) << fid)) != 0 {
+				wanted = true
+				if plan.fast[fid].present {
+					pf = &plan.fast[fid]
+				}
+			}
+		} else if mask.extraSet != nil {
+			if _, ok := mask.extraSet[fid]; ok {
+				wanted = true
+				if f, ok2 := plan.extra[fid]; ok2 {
+					pf = &f
+				}
+			}
+		}
+
+		if !wanted || pf == nil || pf.wireTag != wireTag {
+			switch wireTag {
+			case defs.T_bool, defs.T_i8:
+				if pos+1 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos++
+			case defs.T_i16:
+				if pos+2 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += 2
+			case defs.T_i32:
+				if pos+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += 4
+			case defs.T_i64, defs.T_double:
+				if pos+8 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += 8
+			case defs.T_string:
+				if pos+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				l := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+				pos += 4
+				if l < 0 {
+					return pos, errProjNegLength
+				}
+				if pos+l > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += l
+			default:
+				var err error
+				pos, err = skipWireValue(buf, pos, wireTag, depth)
+				if err != nil {
+					return pos, err
+				}
+			}
+			continue
+		}
+
+		// Decode the wanted field!
+		var err error
+		if wireTag == defs.T_struct && mask.subMasks != nil {
+			if sub := mask.subMasks[fid]; sub != nil {
+				rem := wantCount - found
+				if earlyExit && !projFieldAlreadySeen(fid, seenFast, &seenExtraBuf, seenExtraLen, seenExtraMap) {
+					rem--
+				}
+				subEarlyExit := earlyExit && sub.earlyExit && rem == 0
+				subNoCopy := noCopy && sub.noCopy
+				pos, err = decodeProjSubStruct(buf, pos, base, pf, sub, subEarlyExit, subNoCopy, depth-1)
+			} else {
+				pos, err = decodeProjField(buf, pos, base, pf, noCopy, depth)
+			}
+		} else if wireTag == defs.T_map && mask.mapKeys != nil {
+			if wantKeys, ok := mask.mapKeys[fid]; ok {
+				rem := wantCount - found
+				if earlyExit && !projFieldAlreadySeen(fid, seenFast, &seenExtraBuf, seenExtraLen, seenExtraMap) {
+					rem--
+				}
+				mapEarlyExit := earlyExit && rem == 0
+				pos, err = decodeProjMapStrStr(buf, pos, unsafe.Add(base, pf.offset), pf, wantKeys, mapEarlyExit, noCopy, depth)
+			} else {
+				pos, err = decodeProjField(buf, pos, base, pf, noCopy, depth)
+			}
+		} else {
+			pos, err = decodeProjField(buf, pos, base, pf, noCopy, depth)
+		}
+		if err != nil {
+			return pos, err
+		}
+
+		// Track completion for early exit.
+		if earlyExit {
+			if fid < projMaxFastID {
+				bit := uint64(1) << fid
+				if seenFast&bit == 0 {
+					seenFast |= bit
+					found++
+					if found == wantCount {
+						return pos, nil
+					}
+				}
+			} else {
+				already := false
+				if seenExtraMap != nil {
+					_, already = seenExtraMap[fid]
+				} else {
+					for i := 0; i < seenExtraLen; i++ {
+						if seenExtraBuf[i] == fid {
+							already = true
+							break
+						}
+					}
+				}
+				if !already {
+					if seenExtraMap != nil {
+						seenExtraMap[fid] = struct{}{}
+					} else if seenExtraLen < len(seenExtraBuf) {
+						seenExtraBuf[seenExtraLen] = fid
+						seenExtraLen++
+					} else {
+						seenExtraMap = make(map[uint16]struct{}, len(mask.extraSet))
+						for i := 0; i < seenExtraLen; i++ {
+							seenExtraMap[seenExtraBuf[i]] = struct{}{}
+						}
+						seenExtraMap[fid] = struct{}{}
+					}
+					found++
+					if found == wantCount {
+						return pos, nil
+					}
+				}
+			}
+		}
+	}
+}
+
+func projFieldAlreadySeen(fid uint16, seenFast uint64, seenExtraBuf *[8]uint16, seenExtraLen int, seenExtraMap map[uint16]struct{}) bool {
+	if fid < projMaxFastID {
+		return (seenFast & (uint64(1) << fid)) != 0
+	}
+	if seenExtraMap != nil {
+		_, ok := seenExtraMap[fid]
+		return ok
+	}
+	for i := 0; i < seenExtraLen; i++ {
+		if seenExtraBuf[i] == fid {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeProjSubStruct(buf []byte, pos int, base unsafe.Pointer, pf *projField, sub *FieldMask, earlyExit bool, noCopy bool, depth int) (int, error) {
+	dst := unsafe.Add(base, pf.offset)
+	if pf.isPtr {
+		ptrSlot := (*unsafe.Pointer)(dst)
+		subPtr := *ptrSlot
+		if subPtr == nil {
+			subPtr = reflect.New(pf.elemType).UnsafePointer()
+			*ptrSlot = subPtr
+		}
+		dst = subPtr
+	}
+	subPlan, ok := projGetPlanFast(pf.elemTypeKey)
+	if !ok {
+		var err error
+		subPlan, err = projGetOrBuildPlanByType(pf.elemTypeKey, pf.elemType)
+		if err != nil {
+			return pos, err
+		}
+	}
+	return decodeProjStruct(buf, pos, dst, subPlan, sub, earlyExit, noCopy, depth)
+}
+
+func decodeProjMapStrStr(buf []byte, pos int, dst unsafe.Pointer, pf *projField, wantKeys []string, earlyExit bool, noCopy bool, depth int) (int, error) {
+	if !pf.isMapStrStr {
+		return skipWireValue(buf, pos, defs.T_map, depth)
+	}
+	n := len(buf)
+	if pos+6 > n {
+		return pos, io.ErrUnexpectedEOF
+	}
+	kt := defs.Tag(buf[pos])
+	vt := defs.Tag(buf[pos+1])
+	cnt := int(int32(binary.BigEndian.Uint32(buf[pos+2:])))
+	if cnt < 0 {
+		return pos + 6, errProjNegLength
+	}
+	if kt != defs.T_string || vt != defs.T_string {
+		return skipWireValue(buf, pos, defs.T_map, depth)
+	}
+	pos += 6
+
+	wantLen := len(wantKeys)
+	if wantLen == 0 {
+		if earlyExit {
+			return pos, nil
+		}
+		for i := 0; i < cnt; i++ {
+			if pos+4 > n {
+				return pos, io.ErrUnexpectedEOF
+			}
+			kLen := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+			pos += 4
+			if kLen < 0 {
+				return pos, errProjNegLength
+			}
+			if pos+kLen > n {
+				return pos, io.ErrUnexpectedEOF
+			}
+			pos += kLen
+			if pos+4 > n {
+				return pos, io.ErrUnexpectedEOF
+			}
+			vLen := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+			pos += 4
+			if vLen < 0 {
+				return pos, errProjNegLength
+			}
+			if pos+vLen > n {
+				return pos, io.ErrUnexpectedEOF
+			}
+			pos += vLen
+		}
+		return pos, nil
+	}
+
+	mapSlot := (*map[string]string)(dst)
+	m := *mapSlot
+
+	// Fast path for single-key lookup (e.g. trace/routing header):
+	// hoist key & length outside loop so mismatches reject in 1 integer compare.
+	if wantLen == 1 {
+		wk0 := wantKeys[0]
+		wk0Len := len(wk0)
+		for i := 0; i < cnt; i++ {
+			if pos+4 > n {
+				return pos, io.ErrUnexpectedEOF
+			}
+			kLen := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+			pos += 4
+			if uint(kLen) > uint(n-pos) {
+				if kLen < 0 {
+					return pos, errProjNegLength
+				}
+				return pos, io.ErrUnexpectedEOF
+			}
+			matched := kLen == wk0Len && string(buf[pos:pos+kLen]) == wk0
+			pos += kLen
+
+			if pos+4 > n {
+				return pos, io.ErrUnexpectedEOF
+			}
+			vLen := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+			pos += 4
+			if uint(vLen) > uint(n-pos) {
+				if vLen < 0 {
+					return pos, errProjNegLength
+				}
+				return pos, io.ErrUnexpectedEOF
+			}
+			if !matched {
+				pos += vLen
+				continue
+			}
+
+			var valStr string
+			if vLen == 0 {
+				valStr = ""
+			} else if noCopy {
+				valStr = unsafe.String(&buf[pos], vLen)
+			} else {
+				valStr = string(buf[pos : pos+vLen])
+			}
+			pos += vLen
+
+			if m == nil {
+				m = make(map[string]string, 1)
+				*mapSlot = m
+			}
+			m[wk0] = valStr
+			if earlyExit {
+				return pos, nil
+			}
+		}
+		return pos, nil
+	}
+
+	var matchedBits uint64
+	var matchedExtra map[int]struct{}
+	matchedCount := 0
+
+	for i := 0; i < cnt; i++ {
+		if pos+4 > n {
+			return pos, io.ErrUnexpectedEOF
+		}
+		kLen := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+		pos += 4
+		if kLen < 0 {
+			return pos, errProjNegLength
+		}
+		if pos+kLen > n {
+			return pos, io.ErrUnexpectedEOF
+		}
+		kBytes := buf[pos : pos+kLen]
+		pos += kLen
+
+		if pos+4 > n {
+			return pos, io.ErrUnexpectedEOF
+		}
+		vLen := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+		pos += 4
+		if vLen < 0 {
+			return pos, errProjNegLength
+		}
+		if pos+vLen > n {
+			return pos, io.ErrUnexpectedEOF
+		}
+
+		matchIdx := -1
+		for j, wk := range wantKeys {
+			if len(wk) == kLen && string(kBytes) == wk {
+				matchIdx = j
+				break
+			}
+		}
+		if matchIdx < 0 {
+			pos += vLen
+			continue
+		}
+
+		var valStr string
+		if vLen == 0 {
+			valStr = ""
+		} else if noCopy {
+			valStr = unsafe.String(&buf[pos], vLen)
+		} else {
+			valStr = string(buf[pos : pos+vLen])
+		}
+		pos += vLen
+
+		if m == nil {
+			m = make(map[string]string, wantLen)
+			*mapSlot = m
+		}
+		m[wantKeys[matchIdx]] = valStr
+
+		if earlyExit {
+			if matchIdx < 64 {
+				bit := uint64(1) << uint(matchIdx)
+				if matchedBits&bit == 0 {
+					matchedBits |= bit
+					matchedCount++
+					if matchedCount == wantLen {
+						return pos, nil
+					}
+				}
+			} else {
+				if matchedExtra == nil {
+					matchedExtra = make(map[int]struct{}, wantLen-64)
+				}
+				if _, dup := matchedExtra[matchIdx]; !dup {
+					matchedExtra[matchIdx] = struct{}{}
+					matchedCount++
+					if matchedCount == wantLen {
+						return pos, nil
+					}
+				}
+			}
+		}
+	}
+	return pos, nil
+}
+
+func decodeProjField(buf []byte, pos int, base unsafe.Pointer, pf *projField, noCopy bool, depth int) (int, error) {
 	dst := unsafe.Add(base, pf.offset)
 	n := len(buf)
 
@@ -515,9 +1012,8 @@ func decodeProjField(buf []byte, pos int, base unsafe.Pointer, pf *projField, no
 		consumed, err := DecodeObject(buf[pos:], rv.Interface())
 		return pos + consumed, err
 	default:
-		// Complex container (list/set/map) selected in mask: decode via existing DecodeObject
-		// by wrapping or skipping — for non-struct containers, decode via a 1-field frame.
-		return skipWireValue(buf, pos, pf.wireTag, projMaxDepth)
+		// Complex container (list/set/map) selected in mask: skip wire value.
+		return skipWireValue(buf, pos, pf.wireTag, depth)
 	}
 }
 
@@ -580,14 +1076,53 @@ func skipWireValue(buf []byte, pos int, tag defs.Tag, depth int) (int, error) {
 			if ft == 0 {
 				return pos + 1, nil
 			}
+			if depth <= 1 {
+				return pos, errProjDepthLimit
+			}
 			if pos+3 > n {
 				return pos, io.ErrUnexpectedEOF
 			}
 			pos += 3
-			var err error
-			pos, err = skipWireValue(buf, pos, ft, depth-1)
-			if err != nil {
-				return pos, err
+			switch ft {
+			case defs.T_bool, defs.T_i8:
+				if pos+1 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos++
+			case defs.T_i16:
+				if pos+2 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += 2
+			case defs.T_i32:
+				if pos+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += 4
+			case defs.T_i64, defs.T_double:
+				if pos+8 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += 8
+			case defs.T_string:
+				if pos+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				l := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+				pos += 4
+				if l < 0 {
+					return pos, errProjNegLength
+				}
+				if pos+l > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += l
+			default:
+				var err error
+				pos, err = skipWireValue(buf, pos, ft, depth-1)
+				if err != nil {
+					return pos, err
+				}
 			}
 		}
 	case defs.T_list, defs.T_set:
@@ -615,10 +1150,79 @@ func skipWireValue(buf []byte, pos int, tag defs.Tag, depth int) (int, error) {
 				}
 				l := int(int32(binary.BigEndian.Uint32(buf[pos:])))
 				pos += 4
-				if l < 0 || pos+l > n {
+				if uint(l) > uint(n-pos) {
+					if l < 0 {
+						return pos, errProjNegLength
+					}
 					return pos, io.ErrUnexpectedEOF
 				}
 				pos += l
+			}
+			return pos, nil
+		}
+		if et == defs.T_struct {
+			if cnt > 0 && depth <= 1 {
+				return pos, errProjDepthLimit
+			}
+			for i := 0; i < cnt; i++ {
+				for {
+					if pos >= n {
+						return pos, io.ErrUnexpectedEOF
+					}
+					ft := defs.Tag(buf[pos])
+					if ft == 0 {
+						pos++
+						break
+					}
+					if depth <= 2 {
+						return pos, errProjDepthLimit
+					}
+					if pos+3 > n {
+						return pos, io.ErrUnexpectedEOF
+					}
+					pos += 3
+					switch ft {
+					case defs.T_bool, defs.T_i8:
+						if pos+1 > n {
+							return pos, io.ErrUnexpectedEOF
+						}
+						pos++
+					case defs.T_i16:
+						if pos+2 > n {
+							return pos, io.ErrUnexpectedEOF
+						}
+						pos += 2
+					case defs.T_i32:
+						if pos+4 > n {
+							return pos, io.ErrUnexpectedEOF
+						}
+						pos += 4
+					case defs.T_i64, defs.T_double:
+						if pos+8 > n {
+							return pos, io.ErrUnexpectedEOF
+						}
+						pos += 8
+					case defs.T_string:
+						if pos+4 > n {
+							return pos, io.ErrUnexpectedEOF
+						}
+						l := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+						pos += 4
+						if uint(l) > uint(n-pos) {
+							if l < 0 {
+								return pos, errProjNegLength
+							}
+							return pos, io.ErrUnexpectedEOF
+						}
+						pos += l
+					default:
+						var err error
+						pos, err = skipWireValue(buf, pos, ft, depth-2)
+						if err != nil {
+							return pos, err
+						}
+					}
+				}
 			}
 			return pos, nil
 		}
@@ -654,6 +1258,70 @@ func skipWireValue(buf []byte, pos int, tag defs.Tag, depth int) (int, error) {
 				return pos, io.ErrUnexpectedEOF
 			}
 			return pos + cnt*pair, nil
+		}
+		if kt == defs.T_string && vt == defs.T_string {
+			for i := 0; i < cnt; i++ {
+				if pos+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				kl := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+				pos += 4
+				if uint(kl) > uint(n-pos) {
+					if kl < 0 {
+						return pos, errProjNegLength
+					}
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += kl
+				if pos+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				vl := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+				pos += 4
+				if uint(vl) > uint(n-pos) {
+					if vl < 0 {
+						return pos, errProjNegLength
+					}
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += vl
+			}
+			return pos, nil
+		}
+		if ks > 0 && vt == defs.T_string {
+			for i := 0; i < cnt; i++ {
+				if pos+ks+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += ks
+				vl := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+				pos += 4
+				if vl < 0 {
+					return pos, errProjNegLength
+				}
+				if pos+vl > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += vl
+			}
+			return pos, nil
+		}
+		if kt == defs.T_string && vs > 0 {
+			for i := 0; i < cnt; i++ {
+				if pos+4 > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				kl := int(int32(binary.BigEndian.Uint32(buf[pos:])))
+				pos += 4
+				if kl < 0 {
+					return pos, errProjNegLength
+				}
+				if pos+kl+vs > n {
+					return pos, io.ErrUnexpectedEOF
+				}
+				pos += kl + vs
+			}
+			return pos, nil
 		}
 		for i := 0; i < cnt; i++ {
 			var err error
