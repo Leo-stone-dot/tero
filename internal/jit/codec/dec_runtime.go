@@ -84,27 +84,35 @@ type decProg struct {
 }
 
 // buildDerefArena synthesizes a single GC-exact Go struct type via reflect.StructOf
-// when a struct has >= 2 pointer-to-struct deref slots, collapsing K separate
-// reflect.New heap allocations into 1 contiguous arena allocation at decode time.
+// for compatible pointer-to-struct slots. An interior pointer keeps the
+// entire arena alive, so bound the allocation by the smallest selected slot.
 func buildDerefArena(derefs []derefDesc) reflect.Type {
 	const (
-		maxSlotSize  = 2048
-		maxArenaSize = 8192
-		maxSlots     = 64
+		maxSlotSize        = 2048
+		maxArenaSizeFactor = 4
 	)
 	var idxs []int
 	var total uintptr
+	smallest := uintptr(maxSlotSize)
 	for i := range derefs {
 		dd := &derefs[i]
 		if dd.kind != derefGeneric || dd.rt.Kind() != reflect.Struct {
 			continue
 		}
 		sz := dd.rt.Size()
-		if sz == 0 || sz > maxSlotSize || total+sz > maxArenaSize || len(idxs) >= maxSlots {
+		if sz == 0 || sz > maxSlotSize {
+			continue
+		}
+		nextSmallest := smallest
+		if sz < nextSmallest {
+			nextSmallest = sz
+		}
+		if total+sz > maxArenaSizeFactor*nextSmallest {
 			continue
 		}
 		idxs = append(idxs, i)
 		total += sz
+		smallest = nextSmallest
 	}
 	if len(idxs) < 2 {
 		return nil
@@ -117,6 +125,9 @@ func buildDerefArena(derefs []derefDesc) reflect.Type {
 		}
 	}
 	at := reflect.StructOf(fields)
+	if at.Size() > maxArenaSizeFactor*smallest {
+		return nil
+	}
 	for k, idx := range idxs {
 		derefs[idx].inArena = true
 		derefs[idx].arenaSlot = uint8(k)

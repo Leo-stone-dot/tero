@@ -226,6 +226,25 @@ func TestLeafJIT_DuplicateSetAndOversizedWire(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestDerefArenaBoundsRetainedSize(t *testing.T) {
+	type small struct{ Value int64 }
+	type large struct{ Padding [2000]byte }
+	smallType := reflect.TypeOf(small{})
+	largeType := reflect.TypeOf(large{})
+
+	sparse := []derefDesc{{rt: smallType}, {rt: largeType}}
+	require.Nil(t, buildDerefArena(sparse))
+
+	dense := []derefDesc{{rt: smallType}, {rt: largeType}, {rt: smallType}, {rt: smallType}}
+	arena := buildDerefArena(dense)
+	require.NotNil(t, arena)
+	require.Equal(t, 3*smallType.Size(), arena.Size())
+	require.True(t, dense[0].inArena)
+	require.False(t, dense[1].inArena)
+	require.True(t, dense[2].inArena)
+	require.True(t, dense[3].inArena)
+}
+
 func TestLeafJIT_LeftwardOverlappingBinaryEncode(t *testing.T) {
 	type record struct {
 		Data []byte `frugal:"1,required,binary"`
