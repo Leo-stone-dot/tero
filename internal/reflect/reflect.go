@@ -61,6 +61,9 @@ func Append(b []byte, v interface{}) ([]byte, error) {
 
 	var err error
 	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return b, errors.New("frugal: cannot encode nil interface")
+	}
 	sd := getStructDesc(rv) // copy get and create funcs here for inlining
 	if sd == nil {
 		sd, err = createStructDesc(rv)

@@ -17,7 +17,9 @@
 package frugal
 
 import (
+	"errors"
 	"fmt"
+	stdreflect "reflect"
 
 	"github.com/cloudwego/frugal/internal/reflect"
 	"github.com/cloudwego/gopkg/protocol/thrift"
@@ -44,6 +46,26 @@ func EncodeObject(buf []byte, w thrift.NocopyWriter, val interface{}) (int, erro
 		return len(ret), err
 	}
 	return jitEncodeObject(buf, w, val)
+}
+
+// AppendObject appends the Thrift Binary Protocol serialization of val to dst
+// and returns the extended slice, preserving dst[:len(dst)].
+func AppendObject(dst []byte, val interface{}) ([]byte, error) {
+	if isNoJIT() {
+		if val == nil {
+			return dst, errors.New("frugal: cannot encode nil interface")
+		}
+		if rv := stdreflect.ValueOf(val); rv.Kind() == stdreflect.Pointer && rv.IsNil() {
+			return dst, nil
+		}
+		base := len(dst)
+		ret, err := reflect.Append(dst, val)
+		if err != nil {
+			return dst[:base], err
+		}
+		return ret, nil
+	}
+	return jitAppendObject(dst, val)
 }
 
 // DecodeObject deserializes buf into val with Thrift Binary Protocol.

@@ -36,6 +36,10 @@ func jitEncodeObject(buf []byte, w thrift.NocopyWriter, val interface{}) (int, e
 	panic("JIT is disabled on this build target")
 }
 
+func jitAppendObject(dst []byte, val interface{}) ([]byte, error) {
+	panic("JIT is disabled on this build target")
+}
+
 func jitDecodeObject(buf []byte, val interface{}) (int, error) {
 	panic("JIT is disabled on this build target")
 }

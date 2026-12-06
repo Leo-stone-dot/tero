@@ -53,6 +53,10 @@ func jitEncodeObject(buf []byte, w thrift.NocopyWriter, val interface{}) (int, e
 	return codec.EncodeObject(buf, w, val)
 }
 
+func jitAppendObject(dst []byte, val interface{}) ([]byte, error) {
+	return codec.AppendObject(dst, val)
+}
+
 func jitDecodeObject(buf []byte, val interface{}) (int, error) {
 	return codec.DecodeObject(buf, val)
 }
