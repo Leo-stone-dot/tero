@@ -131,17 +131,18 @@ func TestAppendObjectBufferVariants(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := AppendObject(tc.dst, tc.val)
 			assert.Nil(t, err)
-			if tc.val == complexVal {
+			switch tc.val {
+			case complexVal:
 				assert.Equal(t, len(tc.want), len(got))
 				assertDecodeComplexEqual(t, got, complexVal)
-			} else if tc.val == ov {
+			case ov:
 				assert.Equal(t, len(tc.want), len(got))
 				var decoded overflowStruct
 				n, err := DecodeObject(got, &decoded)
 				assert.Nil(t, err)
 				assert.Equal(t, len(got), n)
 				assert.DeepEqual(t, ov, &decoded)
-			} else {
+			default:
 				assert.True(t, bytes.Equal(tc.want, got))
 			}
 		})
@@ -344,11 +345,12 @@ func TestAppendObjectConcurrent(t *testing.T) {
 			var buf []byte
 			for i := 0; i < iters; i++ {
 				var dst []byte
-				if (id+i)%3 == 0 {
+				switch (id + i) % 3 {
+				case 0:
 					dst = nil
-				} else if (id+i)%3 == 1 {
+				case 1:
 					dst = make([]byte, 0, 15)
-				} else {
+				default:
 					dst = buf[:0]
 				}
 				out, err := AppendObject(dst, val)
