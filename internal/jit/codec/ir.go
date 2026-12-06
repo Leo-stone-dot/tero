@@ -80,9 +80,10 @@ type mapScratch struct {
 }
 
 type smallArrCache struct {
-	elem  reflect.Type
-	slice reflect.Type
-	arr   [9]atomic.Pointer[reflect.Type]
+	elem     reflect.Type
+	slice    reflect.Type
+	arr      [9]atomic.Pointer[reflect.Type]
+	elemProg atomic.Pointer[decProg]
 }
 
 func (c *smallArrCache) alloc(n int) unsafe.Pointer {
@@ -111,6 +112,9 @@ type mapDesc struct {
 	kFixed      int // wire bytes if fixed, else 0
 	vFixed      int // wire bytes if fixed, else 0
 	rt          reflect.Type
+	rtKey       uintptr
+	kStructKey  uintptr
+	vStructKey  uintptr
 	k           *defs.Type
 	v           *defs.Type
 	kBacking    *smallArrCache
@@ -194,6 +198,7 @@ func defsTypeEqual(a, b *defs.Type) bool {
 func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 	md := &mapDesc{
 		rt:     vt.S,
+		rtKey:  rtypeKey(vt.S),
 		k:      cloneDefsType(vt.K),
 		v:      cloneDefsType(vt.V),
 		kTag:   vt.K.Tag(),
@@ -300,11 +305,13 @@ func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 		md.kMapDesc = newMapDesc(md.k, o)
 	} else if md.k.T == defs.T_pointer && md.k.V.T == defs.T_struct {
 		md.kBacking = &smallArrCache{elem: md.k.V.S, slice: reflect.SliceOf(md.k.V.S)}
+		md.kStructKey = rtypeKey(md.k.V.S)
 	}
 	if md.v.T == defs.T_map {
 		md.vMapDesc = newMapDesc(md.v, o)
 	} else if md.v.T == defs.T_pointer && md.v.V.T == defs.T_struct {
 		md.vBacking = &smallArrCache{elem: md.v.V.S, slice: reflect.SliceOf(md.v.V.S)}
+		md.vStructKey = rtypeKey(md.v.V.S)
 	}
 	return md
 }
@@ -319,9 +326,23 @@ const (
 )
 
 type sliceAllocDesc struct {
-	backing  *smallArrCache
-	elemSize uintptr
-	kind     sliceAllocKind
+	backing        *smallArrCache
+	elemSize       uintptr
+	elemKey        uintptr
+	backingElemKey uintptr
+	kind           sliceAllocKind
+}
+
+func (sd *sliceAllocDesc) resolveElemProg(o opts.Options) (*decProg, error) {
+	if p := sd.backing.elemProg.Load(); p != nil {
+		return p, nil
+	}
+	p, err := resolveDecoder(sd.backingElemKey, sd.backing.elem, o)
+	if err != nil {
+		return nil, err
+	}
+	sd.backing.elemProg.Store(p)
+	return p, nil
 }
 
 type derefKind uint8
@@ -334,6 +355,7 @@ const (
 
 type derefDesc struct {
 	rt        reflect.Type
+	rtKey     uintptr
 	kind      derefKind
 	arenaOff  uintptr
 	arenaSlot uint8
@@ -1367,7 +1389,7 @@ func (c *decCompiler) compilePtr(sp int, vt *defs.Type, fopts defs.Options) {
 	// Pointer to struct, string, binary, slice, map: allocate/reuse via VM-Exit.
 	c.ir.emit(decInstr{op: dPush})
 	idx := int64(len(c.ir.derefTypes))
-	dd := derefDesc{rt: ev.S, kind: derefGeneric}
+	dd := derefDesc{rt: ev.S, rtKey: rtypeKey(ev.S), kind: derefGeneric}
 	if ev.T == defs.T_string && ev.S.Kind() == reflect.String {
 		dd.kind = derefString
 	} else if ev.T == defs.T_binary && ev.S.Kind() == reflect.Slice && ev.S.Elem().Kind() == reflect.Uint8 {
@@ -1403,6 +1425,7 @@ func (c *decCompiler) compileList(sp int, vt *defs.Type) {
 	// Complex element slice: 1 VM-Exit allocates slice (and contiguous backing []Struct for []*Struct).
 	desc := sliceAllocDesc{
 		elemSize: et.S.Size(),
+		elemKey:  rtypeKey(et.S),
 		kind:     sliceAllocGeneric,
 	}
 	loopElem := et
@@ -1413,6 +1436,7 @@ func (c *decCompiler) compileList(sp int, vt *defs.Type) {
 	} else if et.T == defs.T_pointer && et.V.T == defs.T_struct {
 		desc.kind = sliceAllocPtrStruct
 		desc.backing = &smallArrCache{elem: et.V.S, slice: reflect.SliceOf(et.V.S)}
+		desc.backingElemKey = rtypeKey(et.V.S)
 		desc.elemSize = et.V.S.Size()
 		loopElem = et.V // JIT decodes directly into contiguous backing []Struct without per-elem DerefAlloc!
 	} else {

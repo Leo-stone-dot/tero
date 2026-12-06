@@ -77,3 +77,49 @@ func DecodeObject(buf []byte, val interface{}) (int, error) {
 	}
 	return jitDecodeObject(buf, val)
 }
+
+// ReusableDecoder is a stateful Thrift Binary Protocol decoder that reuses its
+// internal byte arena (backing decoded strings and []byte slices), maps, slices,
+// and nested pointer structs across DecodeObject calls while guaranteeing that
+// every field absent from buf is reset to its exact zero/default value.
+//
+// Decoded strings and []byte slices remain valid until the next DecodeObject or
+// Reset call on the same ReusableDecoder. Strings and binary slices decoded from
+// fields tagged with "nocopy" reference buf directly. ReusableDecoder is not safe
+// for concurrent use by multiple goroutines; use one per goroutine or a sync.Pool.
+type ReusableDecoder struct {
+	jit *jitReusableDecoder
+}
+
+// NewReusableDecoder returns a new ReusableDecoder.
+func NewReusableDecoder() *ReusableDecoder {
+	if isNoJIT() {
+		return &ReusableDecoder{}
+	}
+	return &ReusableDecoder{jit: newJITReusableDecoder()}
+}
+
+// DecodeObject deserializes buf into val with Thrift Binary Protocol, reusing
+// containers already owned by val and the decoder's internal byte arena while
+// guaranteeing that every field absent from buf is reset to its exact zero/default value.
+func (d *ReusableDecoder) DecodeObject(buf []byte, val interface{}) (int, error) {
+	if isNoJIT() {
+		if val != nil {
+			if rv := stdreflect.ValueOf(val); rv.Kind() == stdreflect.Pointer && !rv.IsNil() {
+				rv.Elem().SetZero()
+			}
+		}
+		return reflect.Decode(buf, val)
+	}
+	if d.jit == nil {
+		d.jit = newJITReusableDecoder()
+	}
+	return d.jit.DecodeObject(buf, val)
+}
+
+// Reset releases the internal byte arena and stash buffers so GC can reclaim memory.
+func (d *ReusableDecoder) Reset() {
+	if d.jit != nil {
+		d.jit.Reset()
+	}
+}

@@ -61,6 +61,12 @@ func jitDecodeObject(buf []byte, val interface{}) (int, error) {
 	return codec.DecodeObject(buf, val)
 }
 
+type jitReusableDecoder = codec.ReusableDecoder
+
+func newJITReusableDecoder() *jitReusableDecoder {
+	return codec.NewReusableDecoder()
+}
+
 // Pretouch compiles vt ahead-of-time to avoid JIT compilation on-the-fly, in
 // order to reduce the first-hit latency.
 func Pretouch(vt reflect.Type, options ...Option) error {
