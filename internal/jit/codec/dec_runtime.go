@@ -81,7 +81,6 @@ type decProg struct {
 	reqs       []reqDesc
 	topInit    defs.DefaultInitializer
 	opts       opts.Options
-	slabHint   atomic.Uint32
 }
 
 // buildDerefArena synthesizes a single GC-exact Go struct type via reflect.StructOf
@@ -229,7 +228,6 @@ func PretouchDecoder(elemType reflect.Type, o opts.Options) (map[reflect.Type]st
 
 const (
 	defaultSlabSize   = 4096
-	maxAdaptiveSlab   = 24576 // 24KB (Go small-object size class, avoids 32KB large-object cliff)
 	defaultStrSlabLen = 64
 	inlineObjsCap     = 16
 	maxPooledObjsCap  = 256
@@ -323,10 +321,6 @@ func putDecCtx(c *decCtxBuf, slot uint64) {
 }
 
 func (s *noscanSlab) ensure(need, align int) {
-	s.ensureWithHint(need, align, defaultSlabSize)
-}
-
-func (s *noscanSlab) ensureWithHint(need, align, hint int) {
 	if align < 1 {
 		align = 1
 	}
@@ -335,10 +329,7 @@ func (s *noscanSlab) ensureWithHint(need, align, hint int) {
 		s.pos = aligned
 		return
 	}
-	sz := hint
-	if sz < defaultSlabSize {
-		sz = defaultSlabSize
-	}
+	sz := defaultSlabSize
 	if need > sz {
 		sz = need
 	}
@@ -580,25 +571,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			need := int(ctx.Arg0)
 			align := int(ctx.Arg1)
 			if need > 0 {
-				hint := defaultSlabSize
-				if depth == 0 {
-					hint = int(prog.slabHint.Load())
-					next := len(slab.buf) * 2
-					if need > next {
-						next = (need + defaultSlabSize - 1) &^ (defaultSlabSize - 1)
-					}
-					if next > maxAdaptiveSlab {
-						next = maxAdaptiveSlab
-					}
-					if next > hint {
-						hint = next
-						prog.slabHint.Store(uint32(hint))
-					}
-					if hint < defaultSlabSize {
-						hint = defaultSlabSize
-					}
-				}
-				slab.ensureWithHint(need, align, hint)
+				slab.ensure(need, align)
 				slabBase = unsafe.Pointer(unsafe.SliceData(slab.buf))
 				ctx.SlabPtr = uintptr(slabBase)
 				ctx.SlabPos = int64(slab.pos)
