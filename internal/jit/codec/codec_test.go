@@ -226,6 +226,33 @@ func TestLeafJIT_DuplicateSetAndOversizedWire(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestLeafJIT_LeftwardOverlappingBinaryEncode(t *testing.T) {
+	type record struct {
+		Data []byte `frugal:"1,required,binary"`
+	}
+
+	// Leave room for the field header and length before either payload.
+	// Test each native copy boundary and both partial and full vector tails.
+	const payload = 7
+	for n := 0; n <= 260; n++ {
+		for _, shift := range []int{1, 3, 17, 31} {
+			backing := make([]byte, payload+n+shift+1)
+			input := backing[payload+shift : payload+shift+n]
+			for i := range input {
+				input[i] = byte(i*37 + 13)
+			}
+			want := bytes.Clone(input)
+			value := &record{Data: input}
+			wire := backing[:EncodedSize(value)]
+			written, err := EncodeObject(wire, nil, value)
+			require.NoError(t, err)
+			require.Equal(t, len(wire), written)
+			require.True(t, bytes.Equal(want, wire[payload:payload+n]),
+				"payload differs at length %d and shift %d", n, shift)
+		}
+	}
+}
+
 func TestLeafJIT_AMD64CodegenDisassembly(t *testing.T) {
 	// Verify AMD64 Leaf-Frame emitter generates valid x86-64 instructions cleanly even when running on ARM64.
 	vt := reflect.TypeOf(testAllTypes{})

@@ -265,7 +265,7 @@ func (g *encGenX64) emitVMExit(exitCode int64, resumeLbl *x86_64.Label) {
 // emitFastCopyX64 copies length bytes from src (RSI) to dst (RDI), where
 // dst=RDI, src=RSI, length=RCX. Uses SSE2 MOVDQU (16B/32B) with overlapping
 // tails for small/medium copies and ERMS REP MOVSB for >=256B.
-// Clobbers RAX, RDX, RDI, RSI, RCX, XMM0, XMM1.
+// Clobbers RAX, RDX, RDI, RSI, RCX, XMM0, XMM1, XMM2, XMM3.
 func emitFastCopyX64(p *x86_64.Program, newLabel func(string) *x86_64.Label) {
 	lLt16 := newLabel("cp_lt16")
 	lLt8 := newLabel("cp_lt8")
@@ -290,7 +290,10 @@ func emitFastCopyX64(p *x86_64.Program, newLabel func(string) *x86_64.Label) {
 	p.Link(lGt32)
 	p.CMPQ(int64(256), x86_64.RCX)
 	p.JAE(lRep)
-	// 33..255 bytes: 32B/iter SSE2 loop + overlapping 32B tail.
+	// Snapshot the tail before writing any chunks. On a leftward move,
+	// earlier stores can overwrite bytes that the overlapping tail reads.
+	p.MOVDQU(xSib(x86_64.RSI, x86_64.RCX, 1, -32), x86_64.XMM2)
+	p.MOVDQU(xSib(x86_64.RSI, x86_64.RCX, 1, -16), x86_64.XMM3)
 	p.Link(lLoop32)
 	p.MOVDQU(xPtr(x86_64.RSI, 0), x86_64.XMM0)
 	p.MOVDQU(xPtr(x86_64.RSI, 16), x86_64.XMM1)
@@ -301,11 +304,9 @@ func emitFastCopyX64(p *x86_64.Program, newLabel func(string) *x86_64.Label) {
 	p.SUBQ(int64(32), x86_64.RCX)
 	p.CMPQ(int64(32), x86_64.RCX)
 	p.JA(lLoop32)
-	// Here 1 <= RCX <= 32 and at least 32 bytes precede RSI/RDI.
-	p.MOVDQU(xSib(x86_64.RSI, x86_64.RCX, 1, -32), x86_64.XMM0)
-	p.MOVDQU(xSib(x86_64.RSI, x86_64.RCX, 1, -16), x86_64.XMM1)
-	p.MOVDQU(x86_64.XMM0, xSib(x86_64.RDI, x86_64.RCX, 1, -32))
-	p.MOVDQU(x86_64.XMM1, xSib(x86_64.RDI, x86_64.RCX, 1, -16))
+	// The advanced RDI plus the remaining RCX still points to the end.
+	p.MOVDQU(x86_64.XMM2, xSib(x86_64.RDI, x86_64.RCX, 1, -32))
+	p.MOVDQU(x86_64.XMM3, xSib(x86_64.RDI, x86_64.RCX, 1, -16))
 	p.JMP(lDone)
 
 	// >=256 bytes: hardware ERMS REP MOVSB (DF=0 guaranteed by Go ABI).
