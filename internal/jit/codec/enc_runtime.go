@@ -39,7 +39,7 @@ var (
 	EncMissCount uint64
 	EncTypeCount uint64
 
-	encCache = newTypeCache[encProg]()
+	encCache = newEncProgCache()
 
 	errNoMem      = errors.New("frugal: buffer is too small")
 	errEncOver    = errors.New("frugal: encoder stack overflow")
@@ -176,7 +176,7 @@ func jitPtr(p uintptr) unsafe.Pointer {
 func EncodedSize(val interface{}) int {
 	typKey, data := efaceParts(val)
 	if typKey != 0 {
-		if prog, ok := encCache.get(typKey); ok {
+		if prog, ok := encCache.getFast(typKey); ok {
 			if prog.isPtr {
 				if data == nil {
 					return 0
@@ -187,8 +187,27 @@ func EncodedSize(val interface{}) int {
 			}
 			if prog.flatMeasure {
 				sz := prog.flatBase
-				for _, t := range prog.flatTerms {
-					sz += int(*(*int64)(unsafe.Add(data, t.lenOff))) * t.mult
+				terms := prog.flatTerms
+				switch len(terms) {
+				case 0:
+				case 1:
+					sz += int(*(*int64)(unsafe.Add(data, terms[0].lenOff))) * terms[0].mult
+				case 2:
+					sz += int(*(*int64)(unsafe.Add(data, terms[0].lenOff))) * terms[0].mult
+					sz += int(*(*int64)(unsafe.Add(data, terms[1].lenOff))) * terms[1].mult
+				case 3:
+					sz += int(*(*int64)(unsafe.Add(data, terms[0].lenOff))) * terms[0].mult
+					sz += int(*(*int64)(unsafe.Add(data, terms[1].lenOff))) * terms[1].mult
+					sz += int(*(*int64)(unsafe.Add(data, terms[2].lenOff))) * terms[2].mult
+				case 4:
+					sz += int(*(*int64)(unsafe.Add(data, terms[0].lenOff))) * terms[0].mult
+					sz += int(*(*int64)(unsafe.Add(data, terms[1].lenOff))) * terms[1].mult
+					sz += int(*(*int64)(unsafe.Add(data, terms[2].lenOff))) * terms[2].mult
+					sz += int(*(*int64)(unsafe.Add(data, terms[3].lenOff))) * terms[3].mult
+				default:
+					for _, t := range terms {
+						sz += int(*(*int64)(unsafe.Add(data, t.lenOff))) * t.mult
+					}
 				}
 				runtime.KeepAlive(val)
 				return sz
@@ -209,12 +228,14 @@ func EncodeObject(buf []byte, w thrift.NocopyWriter, val interface{}) (int, erro
 	if typKey == 0 {
 		return 0, errors.New("frugal: cannot encode nil interface")
 	}
-	prog, ok := encCache.get(typKey)
+	prog, ok := encCache.getFast(typKey)
 	if !ok {
-		var err error
-		prog, err = resolveEncoder(typKey, reflect.TypeOf(val), opts.GetDefaultOptions())
-		if err != nil {
-			return -1, err
+		if prog, ok = encCache.get(typKey); !ok {
+			var err error
+			prog, err = resolveEncoder(typKey, reflect.TypeOf(val), opts.GetDefaultOptions())
+			if err != nil {
+				return -1, err
+			}
 		}
 	}
 

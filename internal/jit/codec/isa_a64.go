@@ -272,6 +272,26 @@ func (a *a64Asm) rev64(rd, rn a64Reg) {
 	a.emit(0xdac00c00 | (uint32(rn) << 5) | uint32(rd))
 }
 
+func (a *a64Asm) ldrq(vt uint32, rn a64Reg, off uint32) {
+	a.emit(0x3dc00000 | ((off >> 4) << 10) | (uint32(rn) << 5) | (vt & 31))
+}
+
+func (a *a64Asm) strq(vt uint32, rn a64Reg, off uint32) {
+	a.emit(0x3d800000 | ((off >> 4) << 10) | (uint32(rn) << 5) | (vt & 31))
+}
+
+func (a *a64Asm) rev64v16b(vd, vn uint32) {
+	a.emit(0x4e200800 | ((vn & 31) << 5) | (vd & 31))
+}
+
+func (a *a64Asm) rev32v16b(vd, vn uint32) {
+	a.emit(0x6e200800 | ((vn & 31) << 5) | (vd & 31))
+}
+
+func (a *a64Asm) rev16v16b(vd, vn uint32) {
+	a.emit(0x4e201800 | ((vn & 31) << 5) | (vd & 31))
+}
+
 // Unsigned scaled-offset loads and stores.
 func (a *a64Asm) ldrb(rt, rn a64Reg, off uint32) {
 	a.emit(0x39400000 | (off << 10) | (uint32(rn) << 5) | uint32(rt))

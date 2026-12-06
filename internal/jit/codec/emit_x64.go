@@ -36,6 +36,80 @@ func xSib(base, idx x86_64.Register64, scale uint8, disp int32) *x86_64.MemoryOp
 	return x86_64.Sib(base, idx, scale, disp)
 }
 
+var (
+	x64HasSSSE3    = vm.HasSSSE3()
+	x64BswapMask64 = [16]byte{7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8}
+	x64BswapMask32 = [16]byte{3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12}
+	x64BswapMask16 = [16]byte{1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14}
+)
+
+// emitSIMDBswapX64 byte-swaps RCX elements of elemSize (2, 4, or 8 bytes)
+// from RSI to RDI using SSSE3 PSHUFB (32B/iter) when available + scalar tail.
+// Clobbers RAX, RDX, RSI, RDI, RCX, XMM0, XMM1, XMM2.
+func emitSIMDBswapX64(p *x86_64.Program, newLabel func(string) *x86_64.Label, elemSize int64) {
+	lTail := newLabel("bs_tail")
+	lDone := newLabel("bs_done")
+
+	if x64HasSSSE3 {
+		elemsPer32 := int64(32 / elemSize)
+		var maskPtr uintptr
+		switch elemSize {
+		case 8:
+			maskPtr = uintptr(unsafe.Pointer(&x64BswapMask64[0]))
+		case 4:
+			maskPtr = uintptr(unsafe.Pointer(&x64BswapMask32[0]))
+		case 2:
+			maskPtr = uintptr(unsafe.Pointer(&x64BswapMask16[0]))
+		}
+		lVec := newLabel("bs_vec")
+		p.CMPQ(elemsPer32, x86_64.RCX)
+		p.JB(lTail)
+		p.MOVQ(maskPtr, x86_64.RAX)
+		p.MOVDQU(xPtr(x86_64.RAX, 0), x86_64.XMM2)
+		p.Link(lVec)
+		p.MOVDQU(xPtr(x86_64.RSI, 0), x86_64.XMM0)
+		p.MOVDQU(xPtr(x86_64.RSI, 16), x86_64.XMM1)
+		p.PSHUFB(x86_64.XMM2, x86_64.XMM0)
+		p.PSHUFB(x86_64.XMM2, x86_64.XMM1)
+		p.MOVDQU(x86_64.XMM0, xPtr(x86_64.RDI, 0))
+		p.MOVDQU(x86_64.XMM1, xPtr(x86_64.RDI, 16))
+		p.ADDQ(int64(32), x86_64.RSI)
+		p.ADDQ(int64(32), x86_64.RDI)
+		p.SUBQ(elemsPer32, x86_64.RCX)
+		p.CMPQ(elemsPer32, x86_64.RCX)
+		p.JAE(lVec)
+	}
+
+	p.Link(lTail)
+	p.TESTQ(x86_64.RCX, x86_64.RCX)
+	p.JZ(lDone)
+	lScal := newLabel("bs_scal")
+	p.Link(lScal)
+	switch elemSize {
+	case 8:
+		p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
+		p.BSWAPQ(x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+		p.ADDQ(int64(8), x86_64.RSI)
+		p.ADDQ(int64(8), x86_64.RDI)
+	case 4:
+		p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+		p.ADDQ(int64(4), x86_64.RSI)
+		p.ADDQ(int64(4), x86_64.RDI)
+	case 2:
+		p.MOVW(xPtr(x86_64.RSI, 0), x86_64.AX)
+		p.ROLW(8, x86_64.AX)
+		p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
+		p.ADDQ(int64(2), x86_64.RSI)
+		p.ADDQ(int64(2), x86_64.RDI)
+	}
+	p.SUBQ(int64(1), x86_64.RCX)
+	p.JNZ(lScal)
+	p.Link(lDone)
+}
+
 func fitsInt32(v int64) bool {
 	return v >= math.MinInt32 && v <= math.MaxInt32
 }
@@ -53,6 +127,37 @@ type encGenX64 struct {
 	lDone   *x86_64.Label
 	lErrOut *x86_64.Label
 	seq     int
+	wpOff   int64
+	bufOff  int64
+}
+
+func (g *encGenX64) flushWP() {
+	if g.wpOff != 0 {
+		if fitsInt32(g.wpOff) {
+			g.p.ADDQ(g.wpOff, x86_64.R8)
+		} else {
+			g.p.MOVQ(g.wpOff, x86_64.RAX)
+			g.p.ADDQ(x86_64.RAX, x86_64.R8)
+		}
+		g.wpOff = 0
+	}
+}
+
+func (g *encGenX64) flushBuf() {
+	if g.bufOff != 0 {
+		if fitsInt32(g.bufOff) {
+			g.p.ADDQ(g.bufOff, x86_64.RBX)
+		} else {
+			g.p.MOVQ(g.bufOff, x86_64.RAX)
+			g.p.ADDQ(x86_64.RAX, x86_64.RBX)
+		}
+		g.bufOff = 0
+	}
+}
+
+func (g *encGenX64) flushAll() {
+	g.flushWP()
+	g.flushBuf()
 }
 
 func (g *encGenX64) newLabel(prefix string) *x86_64.Label {
@@ -82,12 +187,34 @@ func emitEncoderAMD64(ir *encIR) ([]byte, error) {
 	p.Link(g.lStart)
 	g.emitLoadCtx()
 
-	for pc, in := range ir.ins {
+	for pc := 0; pc < len(ir.ins); pc++ {
 		if g.lbl[pc] != nil {
+			g.flushAll()
 			p.Link(g.lbl[pc])
+		}
+		in := ir.ins[pc]
+		// Peephole: fuse eWriteHdr(tag, id) + eWriteScalar(1) into a single 32-bit MOVL store.
+		if in.op == eWriteHdr && pc+1 < len(ir.ins) && g.lbl[pc+1] == nil &&
+			ir.ins[pc+1].op == eWriteScalar && ir.ins[pc+1].iv == 1 {
+			if !fitsInt32(g.wpOff) {
+				g.flushWP()
+			}
+			if !fitsInt32(g.bufOff + 4) {
+				g.flushBuf()
+			}
+			idBE := ((in.iv & 0xff) << 8) | ((in.iv >> 8) & 0xff)
+			hdr24 := (int64(in.uv) & 0xff) | (idBE << 8)
+			p.MOVZBL(xPtr(x86_64.R8, int32(g.wpOff)), x86_64.EAX)
+			p.SHLL(24, x86_64.EAX)
+			p.ORL(hdr24, x86_64.EAX)
+			p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, int32(g.bufOff)))
+			g.bufOff += 4
+			pc++
+			continue
 		}
 		g.emitInstr(in)
 	}
+	g.flushAll()
 	if g.lbl[len(ir.ins)] != nil {
 		p.Link(g.lbl[len(ir.ins)])
 	}
@@ -251,21 +378,32 @@ func (g *encGenX64) emitInstr(in encInstr) {
 	case eNop:
 		return
 	case eHalt:
+		g.flushAll()
 		p.JMP(g.lDone)
 	case eGoto:
+		g.flushAll()
 		p.JMP(g.lbl[in.to])
 	case eIfHasBuf:
+		g.flushAll()
 		p.TESTQ(x86_64.R12, x86_64.R12)
 		p.JNZ(g.lbl[in.to])
 	case eSizeConst:
-		if fitsInt32(in.iv) {
-			p.ADDQ(in.iv, x86_64.RBX)
+		if fitsInt32(g.bufOff + in.iv) {
+			g.bufOff += in.iv
 		} else {
-			p.MOVQ(in.iv, x86_64.RAX)
-			p.ADDQ(x86_64.RAX, x86_64.RBX)
+			g.flushBuf()
+			if fitsInt32(in.iv) {
+				p.ADDQ(in.iv, x86_64.RBX)
+			} else {
+				p.MOVQ(in.iv, x86_64.RAX)
+				p.ADDQ(x86_64.RAX, x86_64.RBX)
+			}
 		}
 	case eSizeDyn:
-		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RAX)
+		if !fitsInt32(g.wpOff + 8) {
+			g.flushWP()
+		}
+		p.MOVQ(xPtr(x86_64.R8, int32(g.wpOff+8)), x86_64.RAX)
 		switch in.iv {
 		case 1:
 		case 2:
@@ -279,54 +417,86 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		}
 		p.ADDQ(x86_64.RAX, x86_64.RBX)
 	case eSizeCheck:
-		p.LEAQ(xPtr(x86_64.RBX, int32(in.iv)), x86_64.RAX)
+		need := g.bufOff + in.iv
+		if !fitsInt32(need) {
+			g.flushBuf()
+			need = in.iv
+		}
+		p.LEAQ(xPtr(x86_64.RBX, int32(need)), x86_64.RAX)
 		p.CMPQ(x86_64.R13, x86_64.RAX)
 		p.JA(g.lNoMem)
 	case eWriteByte:
-		p.MOVB(in.iv&0xff, xSib(x86_64.R12, x86_64.RBX, 1, 0))
-		p.ADDQ(int64(1), x86_64.RBX)
+		if !fitsInt32(g.bufOff + 1) {
+			g.flushBuf()
+		}
+		p.MOVB(in.iv&0xff, xSib(x86_64.R12, x86_64.RBX, 1, int32(g.bufOff)))
+		g.bufOff += 1
 	case eWriteHdr:
-		p.MOVB(int64(in.uv)&0xff, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		if !fitsInt32(g.bufOff + 3) {
+			g.flushBuf()
+		}
+		p.MOVB(int64(in.uv)&0xff, xSib(x86_64.R12, x86_64.RBX, 1, int32(g.bufOff)))
 		idBE := ((in.iv & 0xff) << 8) | ((in.iv >> 8) & 0xff)
-		p.MOVW(idBE, xSib(x86_64.R12, x86_64.RBX, 1, 1))
-		p.ADDQ(int64(3), x86_64.RBX)
+		p.MOVW(idBE, xSib(x86_64.R12, x86_64.RBX, 1, int32(g.bufOff+1)))
+		g.bufOff += 3
 	case eWriteZero32:
-		p.MOVL(int64(0), xSib(x86_64.R12, x86_64.RBX, 1, 0))
-		p.ADDQ(int64(4), x86_64.RBX)
+		if !fitsInt32(g.bufOff + 4) {
+			g.flushBuf()
+		}
+		p.MOVL(int64(0), xSib(x86_64.R12, x86_64.RBX, 1, int32(g.bufOff)))
+		g.bufOff += 4
 	case eWriteScalar:
+		if !fitsInt32(g.wpOff) {
+			g.flushWP()
+		}
+		if !fitsInt32(g.bufOff + in.iv) {
+			g.flushBuf()
+		}
+		wo := int32(g.wpOff)
+		bo := int32(g.bufOff)
 		switch in.iv {
 		case 1:
-			p.MOVB(xPtr(x86_64.R8, 0), x86_64.AL)
-			p.MOVB(x86_64.AL, xSib(x86_64.R12, x86_64.RBX, 1, 0))
-			p.ADDQ(int64(1), x86_64.RBX)
+			p.MOVB(xPtr(x86_64.R8, wo), x86_64.AL)
+			p.MOVB(x86_64.AL, xSib(x86_64.R12, x86_64.RBX, 1, bo))
+			g.bufOff += 1
 		case 2:
-			p.MOVW(xPtr(x86_64.R8, 0), x86_64.AX)
+			p.MOVW(xPtr(x86_64.R8, wo), x86_64.AX)
 			p.ROLW(8, x86_64.AX)
-			p.MOVW(x86_64.AX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
-			p.ADDQ(int64(2), x86_64.RBX)
+			p.MOVW(x86_64.AX, xSib(x86_64.R12, x86_64.RBX, 1, bo))
+			g.bufOff += 2
 		case 4:
-			p.MOVL(xPtr(x86_64.R8, 0), x86_64.EAX)
+			p.MOVL(xPtr(x86_64.R8, wo), x86_64.EAX)
 			p.BSWAPL(x86_64.EAX)
-			p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
-			p.ADDQ(int64(4), x86_64.RBX)
+			p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, bo))
+			g.bufOff += 4
 		case 8:
-			p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RAX)
+			p.MOVQ(xPtr(x86_64.R8, wo), x86_64.RAX)
 			p.BSWAPQ(x86_64.RAX)
-			p.MOVQ(x86_64.RAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
-			p.ADDQ(int64(8), x86_64.RBX)
+			p.MOVQ(x86_64.RAX, xSib(x86_64.R12, x86_64.RBX, 1, bo))
+			g.bufOff += 8
 		}
 	case eWriteEnum:
-		p.MOVL(xPtr(x86_64.R8, 0), x86_64.EAX)
+		if !fitsInt32(g.wpOff) {
+			g.flushWP()
+		}
+		if !fitsInt32(g.bufOff + 4) {
+			g.flushBuf()
+		}
+		p.MOVL(xPtr(x86_64.R8, int32(g.wpOff)), x86_64.EAX)
 		p.BSWAPL(x86_64.EAX)
-		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
-		p.ADDQ(int64(4), x86_64.RBX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, int32(g.bufOff)))
+		g.bufOff += 4
 	case eWriteStr:
+		g.flushBuf()
+		if !fitsInt32(g.wpOff + 8) {
+			g.flushWP()
+		}
 		lNoCopy := g.newLabel("wsnc")
 		lCopy := g.newLabel("wscopy")
 		lAfter := g.newLabel("wsafter")
 		lRes := g.newLabel("wsres")
-		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RSI) // src
-		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RCX) // len
+		p.MOVQ(xPtr(x86_64.R8, int32(g.wpOff)), x86_64.RSI)   // src
+		p.MOVQ(xPtr(x86_64.R8, int32(g.wpOff+8)), x86_64.RCX) // len
 		p.LEAQ(xSib(x86_64.RBX, x86_64.RCX, 1, 4), x86_64.RAX)
 		p.CMPQ(x86_64.R13, x86_64.RAX)
 		p.JA(g.lNoMem)
@@ -353,6 +523,10 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		g.emitLoadCtx()
 		p.Link(lAfter)
 	case eWritePrimSlice:
+		g.flushBuf()
+		if !fitsInt32(g.wpOff + 8) {
+			g.flushWP()
+		}
 		lNil := g.newLabel("psnil")
 		lDone := g.newLabel("psdone")
 		lLoop := g.newLabel("psloop")
@@ -361,10 +535,10 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.JA(g.lNoMem)
 		p.MOVB(int64(in.uv)&0xff, xSib(x86_64.R12, x86_64.RBX, 1, 0))
 		p.ADDQ(int64(1), x86_64.RBX)
-		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RSI)
+		p.MOVQ(xPtr(x86_64.R8, int32(g.wpOff)), x86_64.RSI)
 		p.TESTQ(x86_64.RSI, x86_64.RSI)
 		p.JZ(lNil)
-		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RCX) // cnt
+		p.MOVQ(xPtr(x86_64.R8, int32(g.wpOff+8)), x86_64.RCX) // cnt
 		p.MOVL(x86_64.ECX, x86_64.EAX)
 		p.BSWAPL(x86_64.EAX)
 		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
@@ -387,70 +561,15 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.ADDQ(x86_64.RDX, x86_64.RBX)
 		if in.iv == 1 {
 			g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
-		} else if in.iv == 8 {
-			// 2x unrolled 8-byte BSWAPQ loop.
-			lLoop2 := g.newLabel("ps8_2")
-			lTail1 := g.newLabel("ps8_1")
-			p.CMPQ(int64(2), x86_64.RCX)
-			p.JB(lTail1)
-			p.Link(lLoop2)
-			p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
-			p.MOVQ(xPtr(x86_64.RSI, 8), x86_64.RDX)
-			p.BSWAPQ(x86_64.RAX)
-			p.BSWAPQ(x86_64.RDX)
-			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
-			p.MOVQ(x86_64.RDX, xPtr(x86_64.RDI, 8))
-			p.ADDQ(int64(16), x86_64.RSI)
-			p.ADDQ(int64(16), x86_64.RDI)
-			p.SUBQ(int64(2), x86_64.RCX)
-			p.CMPQ(int64(2), x86_64.RCX)
-			p.JAE(lLoop2)
-			p.Link(lTail1)
-			p.TESTQ(x86_64.RCX, x86_64.RCX)
-			p.JZ(lDone)
-			p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
-			p.BSWAPQ(x86_64.RAX)
-			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
-		} else if in.iv == 4 && in.aux == 0 {
-			// 2x unrolled 4-byte BSWAPL loop.
-			lLoop2 := g.newLabel("ps4_2")
-			lTail1 := g.newLabel("ps4_1")
-			p.CMPQ(int64(2), x86_64.RCX)
-			p.JB(lTail1)
-			p.Link(lLoop2)
-			p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
-			p.MOVL(xPtr(x86_64.RSI, 4), x86_64.EDX)
-			p.BSWAPL(x86_64.EAX)
-			p.BSWAPL(x86_64.EDX)
-			p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
-			p.MOVL(x86_64.EDX, xPtr(x86_64.RDI, 4))
-			p.ADDQ(int64(8), x86_64.RSI)
-			p.ADDQ(int64(8), x86_64.RDI)
-			p.SUBQ(int64(2), x86_64.RCX)
-			p.CMPQ(int64(2), x86_64.RCX)
-			p.JAE(lLoop2)
-			p.Link(lTail1)
-			p.TESTQ(x86_64.RCX, x86_64.RCX)
-			p.JZ(lDone)
-			p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
-			p.BSWAPL(x86_64.EAX)
-			p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+		} else if in.iv == 8 || (in.iv == 4 && in.aux == 0) || in.iv == 2 {
+			emitSIMDBswapX64(p, g.newLabel, in.iv)
 		} else {
 			p.Link(lLoop)
-			switch {
-			case in.iv == 2:
-				p.MOVW(xPtr(x86_64.RSI, 0), x86_64.AX)
-				p.ROLW(8, x86_64.AX)
-				p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(2), x86_64.RSI)
-				p.ADDQ(int64(2), x86_64.RDI)
-			case in.iv == 4 && in.aux == 1:
-				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
-				p.BSWAPL(x86_64.EAX)
-				p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(8), x86_64.RSI)
-				p.ADDQ(int64(4), x86_64.RDI)
-			}
+			p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+			p.ADDQ(int64(8), x86_64.RSI)
+			p.ADDQ(int64(4), x86_64.RDI)
 			p.SUBQ(int64(1), x86_64.RCX)
 			p.JNZ(lLoop)
 		}
@@ -460,13 +579,19 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.ADDQ(int64(4), x86_64.RBX)
 		p.Link(lDone)
 	case eSeek:
-		if fitsInt32(in.iv) {
-			p.ADDQ(in.iv, x86_64.R8)
+		if fitsInt32(g.wpOff + in.iv) {
+			g.wpOff += in.iv
 		} else {
-			p.MOVQ(in.iv, x86_64.RAX)
-			p.ADDQ(x86_64.RAX, x86_64.R8)
+			g.flushWP()
+			if fitsInt32(in.iv) {
+				g.wpOff = in.iv
+			} else {
+				p.MOVQ(in.iv, x86_64.RAX)
+				p.ADDQ(x86_64.RAX, x86_64.R8)
+			}
 		}
 	case ePush:
+		g.flushAll()
 		lRetry := g.newLabel("epretry")
 		lOk := g.newLabel("epok")
 		lRel := g.newLabel("eprel")
@@ -484,17 +609,24 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.MOVQ(x86_64.R8, xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameWP))
 		p.ADDQ(int64(1), x86_64.R9)
 	case ePop:
+		g.flushAll()
 		p.SUBQ(int64(1), x86_64.R9)
 		g.emitLoadEncStackBase(x86_64.RAX)
 		p.MOVQ(x86_64.R9, x86_64.RDX)
 		p.SHLQ(4, x86_64.RDX)
 		p.MOVQ(xSib(x86_64.RAX, x86_64.RDX, 1, vm.EncFrameWP), x86_64.R8)
 	case eDeref:
-		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.R8)
+		if !fitsInt32(g.wpOff) {
+			g.flushWP()
+		}
+		p.MOVQ(xPtr(x86_64.R8, int32(g.wpOff)), x86_64.R8)
+		g.wpOff = 0
 	case eIfNil:
+		g.flushAll()
 		p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
 		p.JE(g.lbl[in.to])
 	case eIfEqImm:
+		g.flushAll()
 		switch in.uv {
 		case 1:
 			p.MOVZBQ(xPtr(x86_64.R8, 0), x86_64.RAX)
@@ -513,6 +645,7 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		}
 		p.JE(g.lbl[in.to])
 	case eIfEqStr:
+		g.flushAll()
 		lit := []byte(in.str)
 		g.ir.strLit = append(g.ir.strLit, lit)
 		lNot := g.newLabel("strneq")
@@ -537,9 +670,11 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		}
 		p.Link(lNot)
 	case eListIfEmpty:
+		g.flushAll()
 		p.CMPQ(int64(0), xPtr(x86_64.R8, 8))
 		p.JE(g.lbl[in.to])
 	case eListBegin:
+		g.flushAll()
 		lRetry := g.newLabel("lbretry")
 		lOk := g.newLabel("lbok")
 		lRel := g.newLabel("lbrel")
@@ -560,6 +695,7 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.ADDQ(int64(1), x86_64.R9)
 		p.MOVQ(xPtr(x86_64.R8, 0), x86_64.R8)
 	case eListNext:
+		g.flushAll()
 		lDone := g.newLabel("lndone")
 		lRes := g.newLabel("lnres")
 		p.LEAQ(xPtr(x86_64.R9, -1), x86_64.RDX)
@@ -578,24 +714,28 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.JMP(g.lbl[in.to])
 		p.Link(lDone)
 	case eMeasureMap:
+		g.flushAll()
 		lRes := g.newLabel("mmres")
 		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
 		g.emitVMExit(vm.ExitMeasureMap, lRes)
 		p.Link(lRes)
 		g.emitLoadCtx()
 	case eEncodeMap:
+		g.flushAll()
 		lRes := g.newLabel("emres")
 		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
 		g.emitVMExit(vm.ExitEncodeMap, lRes)
 		p.Link(lRes)
 		g.emitLoadCtx()
 	case eEncodeDefer:
+		g.flushAll()
 		lRes := g.newLabel("edres")
 		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
 		g.emitVMExit(vm.ExitEncodeDefer, lRes)
 		p.Link(lRes)
 		g.emitLoadCtx()
 	case eCheckUnique:
+		g.flushAll()
 		lRes := g.newLabel("cures")
 		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
 		p.MOVQ(xPtr(x86_64.R8, 8), x86_64.RAX)
@@ -1075,35 +1215,16 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.LEAQ(xSib(x86_64.RBX, x86_64.RAX, 1, 5), x86_64.RBX) // advance IC
 		if wireSize == 1 {
 			g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+		} else if wireSize == 8 || (wireSize == 4 && in.aux == 0) || wireSize == 2 {
+			emitSIMDBswapX64(p, g.newLabel, wireSize)
 		} else {
 			p.Link(lLoop)
-			switch {
-			case wireSize == 2:
-				p.MOVW(xPtr(x86_64.RSI, 0), x86_64.AX)
-				p.ROLW(8, x86_64.AX)
-				p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(2), x86_64.RSI)
-				p.ADDQ(int64(2), x86_64.RDI)
-			case wireSize == 4 && in.aux == 0:
-				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
-				p.BSWAPL(x86_64.EAX)
-				p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(4), x86_64.RSI)
-				p.ADDQ(int64(4), x86_64.RDI)
-			case wireSize == 4 && in.aux == 1:
-				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
-				p.BSWAPL(x86_64.EAX)
-				p.MOVSLQ(x86_64.EAX, x86_64.RAX)
-				p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(4), x86_64.RSI)
-				p.ADDQ(int64(8), x86_64.RDI)
-			case wireSize == 8:
-				p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
-				p.BSWAPQ(x86_64.RAX)
-				p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(8), x86_64.RSI)
-				p.ADDQ(int64(8), x86_64.RDI)
-			}
+			p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVSLQ(x86_64.EAX, x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+			p.ADDQ(int64(4), x86_64.RSI)
+			p.ADDQ(int64(8), x86_64.RDI)
 			p.SUBQ(int64(1), x86_64.RCX)
 			p.JNZ(lLoop)
 		}
