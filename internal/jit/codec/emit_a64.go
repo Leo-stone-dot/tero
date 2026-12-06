@@ -136,6 +136,68 @@ func (g *encGenA64) emitVMExit(exitCode uint64, resumeLbl int) {
 }
 
 // emitInlineCopy copies lenReg bytes from srcReg to dstReg (clobbers aX4..aX7, advances src/dst/len).
+// emitSIMDBswapA64 byte-swaps cnt elements of elemSize (2, 4, or 8 bytes)
+// from src to dst using ARM64 NEON 32B/iter (V0, V1) + scalar tail.
+// Mutates dst, src, cnt; clobbers aX4, aX7, V0, V1.
+func emitSIMDBswapA64(a *a64Asm, dst, src, cnt a64Reg, elemSize int64) {
+	elemsPer32 := uint64(32 / elemSize)
+	lVec := a.newLabel()
+	lTail := a.newLabel()
+	lDone := a.newLabel()
+
+	a.cmpImm(cnt, elemsPer32, aX7)
+	a.bCond(aLO, lTail)
+	a.bind(lVec)
+	a.ldrq(0, src, 0)
+	a.ldrq(1, src, 16)
+	switch elemSize {
+	case 8:
+		a.rev64v16b(0, 0)
+		a.rev64v16b(1, 1)
+	case 4:
+		a.rev32v16b(0, 0)
+		a.rev32v16b(1, 1)
+	case 2:
+		a.rev16v16b(0, 0)
+		a.rev16v16b(1, 1)
+	}
+	a.strq(0, dst, 0)
+	a.strq(1, dst, 16)
+	a.addImm(src, src, 32, aX7)
+	a.addImm(dst, dst, 32, aX7)
+	a.subImm(cnt, cnt, int64(elemsPer32), aX7)
+	a.cmpImm(cnt, elemsPer32, aX7)
+	a.bCond(aHS, lVec)
+
+	a.bind(lTail)
+	a.cbz(cnt, lDone)
+	lScal := a.newLabel()
+	a.bind(lScal)
+	switch elemSize {
+	case 8:
+		a.ldr(aX4, src, 0)
+		a.rev64(aX4, aX4)
+		a.str(aX4, dst, 0)
+		a.addImm(src, src, 8, aX7)
+		a.addImm(dst, dst, 8, aX7)
+	case 4:
+		a.ldrw(aX4, src, 0)
+		a.rev32(aX4, aX4)
+		a.strw(aX4, dst, 0)
+		a.addImm(src, src, 4, aX7)
+		a.addImm(dst, dst, 4, aX7)
+	case 2:
+		a.ldrh(aX4, src, 0)
+		a.rev16(aX4, aX4)
+		a.strh(aX4, dst, 0)
+		a.addImm(src, src, 2, aX7)
+		a.addImm(dst, dst, 2, aX7)
+	}
+	a.subImm(cnt, cnt, 1, aX7)
+	a.cbnz(cnt, lScal)
+	a.bind(lDone)
+}
+
 func (g *encGenA64) emitInlineCopy(dstReg, srcReg, lenReg a64Reg) {
 	lLoop8 := g.a.newLabel()
 	lTail := g.a.newLabel()
@@ -320,34 +382,16 @@ func (g *encGenA64) emitInstr(in encInstr) {
 		g.a.addReg(e64POS, e64POS, aX3) // advance Pos
 		if in.iv == 1 {
 			g.emitInlineCopy(aX8, aX1, aX2)
+		} else if in.iv == 8 || (in.iv == 4 && in.aux == 0) || in.iv == 2 {
+			emitSIMDBswapA64(&g.a, aX8, aX1, aX2, in.iv)
 		} else {
 			g.a.bind(lLoop)
-			switch {
-			case in.iv == 2:
-				g.a.ldrh(aX4, aX1, 0)
-				g.a.rev16(aX4, aX4)
-				g.a.strh(aX4, aX8, 0)
-				g.a.addImm(aX1, aX1, 2, aX7)
-				g.a.addImm(aX8, aX8, 2, aX7)
-			case in.iv == 4 && in.aux == 0:
-				g.a.ldrw(aX4, aX1, 0)
-				g.a.rev32(aX4, aX4)
-				g.a.strw(aX4, aX8, 0)
-				g.a.addImm(aX1, aX1, 4, aX7)
-				g.a.addImm(aX8, aX8, 4, aX7)
-			case in.iv == 4 && in.aux == 1: // enum (8B Go int64 -> 4B wire i32)
-				g.a.ldrw(aX4, aX1, 0)
-				g.a.rev32(aX4, aX4)
-				g.a.strw(aX4, aX8, 0)
-				g.a.addImm(aX1, aX1, 8, aX7)
-				g.a.addImm(aX8, aX8, 4, aX7)
-			case in.iv == 8:
-				g.a.ldr(aX4, aX1, 0)
-				g.a.rev64(aX4, aX4)
-				g.a.str(aX4, aX8, 0)
-				g.a.addImm(aX1, aX1, 8, aX7)
-				g.a.addImm(aX8, aX8, 8, aX7)
-			}
+			// enum (8B Go int64 -> 4B wire i32)
+			g.a.ldrw(aX4, aX1, 0)
+			g.a.rev32(aX4, aX4)
+			g.a.strw(aX4, aX8, 0)
+			g.a.addImm(aX1, aX1, 8, aX7)
+			g.a.addImm(aX8, aX8, 4, aX7)
 			g.a.subImm(aX2, aX2, 1, aX7)
 			g.a.cbnz(aX2, lLoop)
 		}
@@ -1010,35 +1054,16 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.mov(d64IC, aX4)           // advance IC
 		if wireSize == 1 {
 			g.emitInlineCopy(aX10, aX9, aX1)
+		} else if wireSize == 8 || (wireSize == 4 && in.aux == 0) || wireSize == 2 {
+			emitSIMDBswapA64(&g.a, aX10, aX9, aX1, wireSize)
 		} else {
 			g.a.bind(lLoop)
-			switch {
-			case wireSize == 2:
-				g.a.ldrh(aX4, aX9, 0)
-				g.a.rev16(aX4, aX4)
-				g.a.strh(aX4, aX10, 0)
-				g.a.addImm(aX9, aX9, 2, aX7)
-				g.a.addImm(aX10, aX10, 2, aX7)
-			case wireSize == 4 && in.aux == 0:
-				g.a.ldrw(aX4, aX9, 0)
-				g.a.rev32(aX4, aX4)
-				g.a.strw(aX4, aX10, 0)
-				g.a.addImm(aX9, aX9, 4, aX7)
-				g.a.addImm(aX10, aX10, 4, aX7)
-			case wireSize == 4 && in.aux == 1:
-				g.a.ldrw(aX4, aX9, 0)
-				g.a.rev32(aX4, aX4)
-				g.a.sxtw(aX4, aX4)
-				g.a.str(aX4, aX10, 0)
-				g.a.addImm(aX9, aX9, 4, aX7)
-				g.a.addImm(aX10, aX10, 8, aX7)
-			case wireSize == 8:
-				g.a.ldr(aX4, aX9, 0)
-				g.a.rev64(aX4, aX4)
-				g.a.str(aX4, aX10, 0)
-				g.a.addImm(aX9, aX9, 8, aX7)
-				g.a.addImm(aX10, aX10, 8, aX7)
-			}
+			g.a.ldrw(aX4, aX9, 0)
+			g.a.rev32(aX4, aX4)
+			g.a.sxtw(aX4, aX4)
+			g.a.str(aX4, aX10, 0)
+			g.a.addImm(aX9, aX9, 4, aX7)
+			g.a.addImm(aX10, aX10, 8, aX7)
 			g.a.subImm(aX1, aX1, 1, aX7)
 			g.a.cbnz(aX1, lLoop)
 		}

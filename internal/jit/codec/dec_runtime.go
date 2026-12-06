@@ -39,7 +39,7 @@ var (
 	DecMissCount uint64
 	DecTypeCount uint64
 
-	decCache = newTypeCache[decProg]()
+	decCache = newDecProgCache()
 
 	zeroBytes     = make([]byte, 0)
 	zeroSliceBase = unsafe.Pointer(unsafe.SliceData(zeroBytes))
@@ -72,6 +72,7 @@ func (e DecodeError) Error() string {
 type decProg struct {
 	entryPC    uintptr
 	vt         reflect.Type // element type T (caller passes *T)
+	arenaType  reflect.Type // optional reflect.StructOf arena batching >=2 *SubStruct deref allocations
 	maps       []*mapDesc
 	defers     []reflect.Type
 	derefTypes []derefDesc
@@ -80,6 +81,48 @@ type decProg struct {
 	reqs       []reqDesc
 	topInit    defs.DefaultInitializer
 	opts       opts.Options
+}
+
+// buildDerefArena synthesizes a single GC-exact Go struct type via reflect.StructOf
+// when a struct has >= 2 pointer-to-struct deref slots, collapsing K separate
+// reflect.New heap allocations into 1 contiguous arena allocation at decode time.
+func buildDerefArena(derefs []derefDesc) reflect.Type {
+	const (
+		maxSlotSize  = 2048
+		maxArenaSize = 8192
+		maxSlots     = 64
+	)
+	var idxs []int
+	var total uintptr
+	for i := range derefs {
+		dd := &derefs[i]
+		if dd.kind != derefGeneric || dd.rt.Kind() != reflect.Struct {
+			continue
+		}
+		sz := dd.rt.Size()
+		if sz == 0 || sz > maxSlotSize || total+sz > maxArenaSize || len(idxs) >= maxSlots {
+			continue
+		}
+		idxs = append(idxs, i)
+		total += sz
+	}
+	if len(idxs) < 2 {
+		return nil
+	}
+	fields := make([]reflect.StructField, len(idxs))
+	for k, idx := range idxs {
+		fields[k] = reflect.StructField{
+			Name: fmt.Sprintf("F%d", k),
+			Type: derefs[idx].rt,
+		}
+	}
+	at := reflect.StructOf(fields)
+	for k, idx := range idxs {
+		derefs[idx].inArena = true
+		derefs[idx].arenaSlot = uint8(k)
+		derefs[idx].arenaOff = at.Field(k).Offset
+	}
+	return at
 }
 
 type ifaceHeader struct {
@@ -112,9 +155,11 @@ func resolveDecoder(elemKey uintptr, elemType reflect.Type, o opts.Options) (*de
 			return nil, err
 		}
 		atomic.AddUint64(&DecTypeCount, 1)
+		arenaType := buildDerefArena(ir.derefTypes)
 		return &decProg{
 			entryPC:    pc,
 			vt:         elemType,
+			arenaType:  arenaType,
 			maps:       ir.maps,
 			defers:     ir.defers,
 			derefTypes: ir.derefTypes,
@@ -150,9 +195,11 @@ func PretouchDecoder(elemType reflect.Type, o opts.Options) (map[reflect.Type]st
 			return nil, err
 		}
 		atomic.AddUint64(&DecTypeCount, 1)
+		arenaType := buildDerefArena(ir.derefTypes)
 		return &decProg{
 			entryPC:    pc,
 			vt:         elemType,
+			arenaType:  arenaType,
 			maps:       ir.maps,
 			defers:     ir.defers,
 			derefTypes: ir.derefTypes,
@@ -340,7 +387,7 @@ func (s *noscanSlab) allocI32Slice(n int) []int32 {
 }
 
 // Cache ptrTypeKey -> *decProg so DecodeObject skips reflect.TypeOf(val).Elem() on hot path!
-var ptrDecCache = newTypeCache[decProg]()
+var ptrDecCache = newDecProgCache()
 
 // DecodeObject deserializes buf into val (must be a non-nil pointer).
 func DecodeObject(buf []byte, val interface{}) (int, error) {
@@ -348,7 +395,10 @@ func DecodeObject(buf []byte, val interface{}) (int, error) {
 	if ptrKey == 0 {
 		return 0, DecodeError{nil}
 	}
-	prog, ok := ptrDecCache.get(ptrKey)
+	prog, ok := ptrDecCache.getFast(ptrKey)
+	if !ok {
+		prog, ok = ptrDecCache.get(ptrKey)
+	}
 	if !ok {
 		vt := reflect.TypeOf(val)
 		if vt.Kind() != reflect.Pointer {
@@ -456,6 +506,8 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 
 	var dynStack []vm.DecFrame
 	var reqStack []multiReqState
+	var arenaBase unsafe.Pointer
+	var arenaUsed uint64
 
 	getStackSlice := func() []vm.DecFrame {
 		if dynStack != nil {
@@ -517,7 +569,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
 		case vm.ExitDerefAlloc:
-			dd := prog.derefTypes[ctx.Arg0]
+			dd := &prog.derefTypes[ctx.Arg0]
 			dst := (*unsafe.Pointer)(unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff)))
 			p := *dst
 			if p == nil {
@@ -527,7 +579,20 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				case derefBinary:
 					p = unsafe.Pointer(new([]byte))
 				default:
-					p = reflect.New(dd.rt).UnsafePointer()
+					if dd.inArena {
+						bit := uint64(1) << dd.arenaSlot
+						if arenaUsed&bit == 0 {
+							if arenaBase == nil {
+								arenaBase = reflect.New(prog.arenaType).UnsafePointer()
+							}
+							arenaUsed |= bit
+							p = unsafe.Add(arenaBase, dd.arenaOff)
+						} else {
+							p = reflect.New(dd.rt).UnsafePointer()
+						}
+					} else {
+						p = reflect.New(dd.rt).UnsafePointer()
+					}
 				}
 				*dst = p // Go compiler emits exact GC write barrier!
 			}

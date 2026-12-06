@@ -15,3 +15,8 @@ TEXT ·Enter(SB), $32-24
 	CALL (R9)
 	MOVD R0, ret+16(FP)
 	RET
+
+// func HasSSSE3() bool
+TEXT ·HasSSSE3(SB), NOSPLIT, $0-1
+	MOVB ZR, ret+0(FP)
+	RET

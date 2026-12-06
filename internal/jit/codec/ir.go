@@ -313,8 +313,11 @@ const (
 )
 
 type derefDesc struct {
-	rt   reflect.Type
-	kind derefKind
+	rt        reflect.Type
+	kind      derefKind
+	arenaOff  uintptr
+	arenaSlot uint8
+	inArena   bool
 }
 
 const (

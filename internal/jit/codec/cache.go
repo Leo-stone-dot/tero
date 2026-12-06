@@ -31,7 +31,7 @@ type eface struct {
 	data unsafe.Pointer
 }
 
-// typeKey returns the canonical immutable type descriptor pointer for any value's dynamic type.
+// efaceParts returns the canonical immutable type descriptor pointer and data pointer.
 func efaceParts(v interface{}) (typ uintptr, data unsafe.Pointer) {
 	e := (*eface)(unsafe.Pointer(&v))
 	return e.typ, e.data
@@ -43,98 +43,109 @@ func rtypeKey(t reflect.Type) uintptr {
 	return uintptr(e.data)
 }
 
-type cacheEntry[T any] struct {
-	key atomic.Uintptr
-	val atomic.Pointer[T]
+// --- Non-generic encProgCache (100% inlinable fast path, zero generic dict) ---
+
+type encCacheEntry struct {
+	key uintptr
+	val unsafe.Pointer
 }
 
-type cacheTable[T any] struct {
+type encCacheTable struct {
 	mask uint32
 	n    uint32
-	ents []cacheEntry[T]
+	ents []encCacheEntry
 }
 
-func newCacheTable[T any](cap int) *cacheTable[T] {
-	return &cacheTable[T]{
+func newEncCacheTable(cap int) *encCacheTable {
+	return &encCacheTable{
 		mask: uint32(cap - 1),
-		ents: make([]cacheEntry[T], cap),
+		ents: make([]encCacheEntry, cap),
 	}
 }
 
-func hashPtr(p uintptr) uint32 {
-	x := uint64(p)
-	x ^= x >> 33
-	x *= 0xff51afd7ed558ccd
-	x ^= x >> 33
-	return uint32(x)
-}
-
-func (t *cacheTable[T]) get(k uintptr) (*T, bool) {
-	idx := hashPtr(k) & t.mask
-	for i := uint32(0); i <= t.mask; i++ {
-		ek := t.ents[idx].key.Load()
+//go:noinline
+func (t *encCacheTable) getSlow(k uintptr, idx uint32) (*encProg, bool) {
+	if atomic.LoadUintptr(&t.ents[idx].key) == 0 {
+		return nil, false
+	}
+	for i := uint32(1); i <= t.mask; i++ {
+		idx = (idx + 1) & t.mask
+		ek := atomic.LoadUintptr(&t.ents[idx].key)
 		if ek == k {
-			return t.ents[idx].val.Load(), true
+			return (*encProg)(atomic.LoadPointer(&t.ents[idx].val)), true
 		}
 		if ek == 0 {
 			return nil, false
 		}
-		idx = (idx + 1) & t.mask
 	}
 	return nil, false
 }
 
-func (t *cacheTable[T]) insert(k uintptr, v *T) {
-	idx := hashPtr(k) & t.mask
+func (t *encCacheTable) insert(k uintptr, v *encProg) {
+	idx := uint32((k>>4)^(k>>14)) & t.mask
 	for {
-		ek := t.ents[idx].key.Load()
-		if ek == 0 || ek == k {
-			t.ents[idx].val.Store(v)
-			if ek == 0 {
-				t.n++
-				t.ents[idx].key.Store(k)
-			}
+		ek := atomic.LoadUintptr(&t.ents[idx].key)
+		if ek == k {
+			return
+		}
+		if ek == 0 {
+			t.ents[idx].val = unsafe.Pointer(v)
+			t.n++
+			atomic.StoreUintptr(&t.ents[idx].key, k)
 			return
 		}
 		idx = (idx + 1) & t.mask
 	}
 }
 
-func (t *cacheTable[T]) growAndAdd(k uintptr, v *T) *cacheTable[T] {
-	nt := newCacheTable[T](len(t.ents) << 1)
+func (t *encCacheTable) growAndAdd(k uintptr, v *encProg) *encCacheTable {
+	nt := newEncCacheTable(len(t.ents) << 1)
 	for i := range t.ents {
-		if ek := t.ents[i].key.Load(); ek != 0 {
-			nt.insert(ek, t.ents[i].val.Load())
+		if ek := atomic.LoadUintptr(&t.ents[i].key); ek != 0 {
+			nt.insert(ek, (*encProg)(atomic.LoadPointer(&t.ents[i].val)))
 		}
 	}
 	nt.insert(k, v)
 	return nt
 }
 
-// typeCache is a lock-free open-addressing cache keyed by canonical Go type pointer.
-type typeCache[T any] struct {
+type encProgCache struct {
 	mu  sync.Mutex
-	ptr atomic.Pointer[cacheTable[T]]
+	ptr unsafe.Pointer
 }
 
-func newTypeCache[T any]() *typeCache[T] {
-	c := &typeCache[T]{}
-	c.ptr.Store(newCacheTable[T](1024))
+func newEncProgCache() *encProgCache {
+	c := &encProgCache{}
+	atomic.StorePointer(&c.ptr, unsafe.Pointer(newEncCacheTable(1024)))
 	return c
 }
 
-func (c *typeCache[T]) get(k uintptr) (*T, bool) {
-	return c.ptr.Load().get(k)
+func (c *encProgCache) getFast(k uintptr) (*encProg, bool) {
+	t := (*encCacheTable)(atomic.LoadPointer(&c.ptr))
+	e := &t.ents[uint32((k>>4)^(k>>14))&t.mask]
+	if atomic.LoadUintptr(&e.key) == k {
+		return (*encProg)(e.val), true
+	}
+	return nil, false
 }
 
-func (c *typeCache[T]) getOrCompute(k uintptr, fn func() (*T, error)) (*T, error) {
+func (c *encProgCache) get(k uintptr) (*encProg, bool) {
+	t := (*encCacheTable)(atomic.LoadPointer(&c.ptr))
+	idx := uint32((k>>4)^(k>>14)) & t.mask
+	if e := &t.ents[idx]; atomic.LoadUintptr(&e.key) == k {
+		return (*encProg)(e.val), true
+	}
+	return t.getSlow(k, idx)
+}
+
+func (c *encProgCache) getOrCompute(k uintptr, fn func() (*encProg, error)) (*encProg, error) {
 	if v, ok := c.get(k); ok {
 		return v, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := c.ptr.Load()
-	if v, ok := t.get(k); ok {
+	t := (*encCacheTable)(atomic.LoadPointer(&c.ptr))
+	if v, ok := c.get(k); ok {
 		return v, nil
 	}
 	v, err := fn()
@@ -142,7 +153,124 @@ func (c *typeCache[T]) getOrCompute(k uintptr, fn func() (*T, error)) (*T, error
 		return nil, err
 	}
 	if int(t.n+1)*2 > len(t.ents) {
-		c.ptr.Store(t.growAndAdd(k, v))
+		atomic.StorePointer(&c.ptr, unsafe.Pointer(t.growAndAdd(k, v)))
+	} else {
+		t.insert(k, v)
+	}
+	return v, nil
+}
+
+// --- Non-generic decProgCache (100% inlinable fast path, zero generic dict) ---
+
+type decCacheEntry struct {
+	key uintptr
+	val unsafe.Pointer
+}
+
+type decCacheTable struct {
+	mask uint32
+	n    uint32
+	ents []decCacheEntry
+}
+
+func newDecCacheTable(cap int) *decCacheTable {
+	return &decCacheTable{
+		mask: uint32(cap - 1),
+		ents: make([]decCacheEntry, cap),
+	}
+}
+
+//go:noinline
+func (t *decCacheTable) getSlow(k uintptr, idx uint32) (*decProg, bool) {
+	if atomic.LoadUintptr(&t.ents[idx].key) == 0 {
+		return nil, false
+	}
+	for i := uint32(1); i <= t.mask; i++ {
+		idx = (idx + 1) & t.mask
+		ek := atomic.LoadUintptr(&t.ents[idx].key)
+		if ek == k {
+			return (*decProg)(atomic.LoadPointer(&t.ents[idx].val)), true
+		}
+		if ek == 0 {
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func (t *decCacheTable) insert(k uintptr, v *decProg) {
+	idx := uint32((k>>4)^(k>>14)) & t.mask
+	for {
+		ek := atomic.LoadUintptr(&t.ents[idx].key)
+		if ek == k {
+			return
+		}
+		if ek == 0 {
+			t.ents[idx].val = unsafe.Pointer(v)
+			t.n++
+			atomic.StoreUintptr(&t.ents[idx].key, k)
+			return
+		}
+		idx = (idx + 1) & t.mask
+	}
+}
+
+func (t *decCacheTable) growAndAdd(k uintptr, v *decProg) *decCacheTable {
+	nt := newDecCacheTable(len(t.ents) << 1)
+	for i := range t.ents {
+		if ek := atomic.LoadUintptr(&t.ents[i].key); ek != 0 {
+			nt.insert(ek, (*decProg)(atomic.LoadPointer(&t.ents[i].val)))
+		}
+	}
+	nt.insert(k, v)
+	return nt
+}
+
+type decProgCache struct {
+	mu  sync.Mutex
+	ptr unsafe.Pointer
+}
+
+func newDecProgCache() *decProgCache {
+	c := &decProgCache{}
+	atomic.StorePointer(&c.ptr, unsafe.Pointer(newDecCacheTable(1024)))
+	return c
+}
+
+func (c *decProgCache) getFast(k uintptr) (*decProg, bool) {
+	t := (*decCacheTable)(atomic.LoadPointer(&c.ptr))
+	e := &t.ents[uint32((k>>4)^(k>>14))&t.mask]
+	if atomic.LoadUintptr(&e.key) == k {
+		return (*decProg)(e.val), true
+	}
+	return nil, false
+}
+
+func (c *decProgCache) get(k uintptr) (*decProg, bool) {
+	t := (*decCacheTable)(atomic.LoadPointer(&c.ptr))
+	idx := uint32((k>>4)^(k>>14)) & t.mask
+	if e := &t.ents[idx]; atomic.LoadUintptr(&e.key) == k {
+		return (*decProg)(e.val), true
+	}
+	return t.getSlow(k, idx)
+}
+
+func (c *decProgCache) getOrCompute(k uintptr, fn func() (*decProg, error)) (*decProg, error) {
+	if v, ok := c.get(k); ok {
+		return v, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := (*decCacheTable)(atomic.LoadPointer(&c.ptr))
+	if v, ok := c.get(k); ok {
+		return v, nil
+	}
+	v, err := fn()
+	if err != nil {
+		return nil, err
+	}
+	if int(t.n+1)*2 > len(t.ents) {
+		atomic.StorePointer(&c.ptr, unsafe.Pointer(t.growAndAdd(k, v)))
 	} else {
 		t.insert(k, v)
 	}

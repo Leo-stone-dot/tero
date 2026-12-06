@@ -16,3 +16,12 @@ TEXT ·Enter(SB), $32-24
 	PXOR X15, X15
 	MOVQ AX, ret+16(FP)
 	RET
+
+// func HasSSSE3() bool
+TEXT ·HasSSSE3(SB), NOSPLIT, $0-1
+	MOVL $1, AX
+	CPUID
+	SHRL $9, CX
+	ANDL $1, CX
+	MOVB CL, ret+0(FP)
+	RET
