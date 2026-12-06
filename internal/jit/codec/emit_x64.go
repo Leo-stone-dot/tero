@@ -135,32 +135,104 @@ func (g *encGenX64) emitVMExit(exitCode int64, resumeLbl *x86_64.Label) {
 	p.RET()
 }
 
-func (g *encGenX64) emitInlineCopy(dst, src, length x86_64.Register64) {
-	p := g.p
-	l8 := g.newLabel("cp8")
-	l1 := g.newLabel("cp1")
-	lDone := g.newLabel("cpdone")
-	p.TESTQ(length, length)
+// emitFastCopyX64 copies length bytes from src (RSI) to dst (RDI), where
+// dst=RDI, src=RSI, length=RCX. Uses SSE2 MOVDQU (16B/32B) with overlapping
+// tails for small/medium copies and ERMS REP MOVSB for >=256B.
+// Clobbers RAX, RDX, RDI, RSI, RCX, XMM0, XMM1.
+func emitFastCopyX64(p *x86_64.Program, newLabel func(string) *x86_64.Label) {
+	lLt16 := newLabel("cp_lt16")
+	lLt8 := newLabel("cp_lt8")
+	lLt4 := newLabel("cp_lt4")
+	l1 := newLabel("cp_1")
+	lGt32 := newLabel("cp_gt32")
+	lLoop32 := newLabel("cp_loop32")
+	lRep := newLabel("cp_rep")
+	lDone := newLabel("cp_done")
+
+	p.CMPQ(int64(16), x86_64.RCX)
+	p.JB(lLt16)
+	p.CMPQ(int64(32), x86_64.RCX)
+	p.JA(lGt32)
+	// 16..32 bytes: 2 overlapping SSE2 16-byte moves (zero loops).
+	p.MOVDQU(xPtr(x86_64.RSI, 0), x86_64.XMM0)
+	p.MOVDQU(xSib(x86_64.RSI, x86_64.RCX, 1, -16), x86_64.XMM1)
+	p.MOVDQU(x86_64.XMM0, xPtr(x86_64.RDI, 0))
+	p.MOVDQU(x86_64.XMM1, xSib(x86_64.RDI, x86_64.RCX, 1, -16))
+	p.JMP(lDone)
+
+	p.Link(lGt32)
+	p.CMPQ(int64(256), x86_64.RCX)
+	p.JAE(lRep)
+	// 33..255 bytes: 32B/iter SSE2 loop + overlapping 32B tail.
+	p.Link(lLoop32)
+	p.MOVDQU(xPtr(x86_64.RSI, 0), x86_64.XMM0)
+	p.MOVDQU(xPtr(x86_64.RSI, 16), x86_64.XMM1)
+	p.MOVDQU(x86_64.XMM0, xPtr(x86_64.RDI, 0))
+	p.MOVDQU(x86_64.XMM1, xPtr(x86_64.RDI, 16))
+	p.ADDQ(int64(32), x86_64.RSI)
+	p.ADDQ(int64(32), x86_64.RDI)
+	p.SUBQ(int64(32), x86_64.RCX)
+	p.CMPQ(int64(32), x86_64.RCX)
+	p.JA(lLoop32)
+	// Here 1 <= RCX <= 32 and at least 32 bytes precede RSI/RDI.
+	p.MOVDQU(xSib(x86_64.RSI, x86_64.RCX, 1, -32), x86_64.XMM0)
+	p.MOVDQU(xSib(x86_64.RSI, x86_64.RCX, 1, -16), x86_64.XMM1)
+	p.MOVDQU(x86_64.XMM0, xSib(x86_64.RDI, x86_64.RCX, 1, -32))
+	p.MOVDQU(x86_64.XMM1, xSib(x86_64.RDI, x86_64.RCX, 1, -16))
+	p.JMP(lDone)
+
+	// >=256 bytes: hardware ERMS REP MOVSB (DF=0 guaranteed by Go ABI).
+	p.Link(lRep)
+	p.Data([]byte{0xf3, 0xa4})
+	p.JMP(lDone)
+
+	// 0..15 bytes: overlapping power-of-2 moves (zero loops).
+	p.Link(lLt16)
+	p.CMPQ(int64(8), x86_64.RCX)
+	p.JB(lLt8)
+	p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
+	p.MOVQ(xSib(x86_64.RSI, x86_64.RCX, 1, -8), x86_64.RDX)
+	p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+	p.MOVQ(x86_64.RDX, xSib(x86_64.RDI, x86_64.RCX, 1, -8))
+	p.JMP(lDone)
+
+	p.Link(lLt8)
+	p.CMPQ(int64(4), x86_64.RCX)
+	p.JB(lLt4)
+	p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+	p.MOVL(xSib(x86_64.RSI, x86_64.RCX, 1, -4), x86_64.EDX)
+	p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+	p.MOVL(x86_64.EDX, xSib(x86_64.RDI, x86_64.RCX, 1, -4))
+	p.JMP(lDone)
+
+	p.Link(lLt4)
+	p.TESTQ(x86_64.RCX, x86_64.RCX)
 	p.JZ(lDone)
-	p.Link(l8)
-	p.CMPQ(int64(8), length)
+	p.CMPQ(int64(2), x86_64.RCX)
 	p.JB(l1)
-	p.MOVQ(xPtr(src, 0), x86_64.RAX)
-	p.MOVQ(x86_64.RAX, xPtr(dst, 0))
-	p.ADDQ(int64(8), src)
-	p.ADDQ(int64(8), dst)
-	p.SUBQ(int64(8), length)
-	p.JMP(l8)
+	p.MOVW(xPtr(x86_64.RSI, 0), x86_64.AX)
+	p.MOVW(xSib(x86_64.RSI, x86_64.RCX, 1, -2), x86_64.DX)
+	p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
+	p.MOVW(x86_64.DX, xSib(x86_64.RDI, x86_64.RCX, 1, -2))
+	p.JMP(lDone)
+
 	p.Link(l1)
-	p.TESTQ(length, length)
-	p.JZ(lDone)
-	p.MOVB(xPtr(src, 0), x86_64.AL)
-	p.MOVB(x86_64.AL, xPtr(dst, 0))
-	p.ADDQ(int64(1), src)
-	p.ADDQ(int64(1), dst)
-	p.SUBQ(int64(1), length)
-	p.JNZ(l1)
+	p.MOVB(xPtr(x86_64.RSI, 0), x86_64.AL)
+	p.MOVB(x86_64.AL, xPtr(x86_64.RDI, 0))
 	p.Link(lDone)
+}
+
+func (g *encGenX64) emitInlineCopy(dst, src, length x86_64.Register64) {
+	if dst != x86_64.RDI {
+		g.p.MOVQ(dst, x86_64.RDI)
+	}
+	if src != x86_64.RSI {
+		g.p.MOVQ(src, x86_64.RSI)
+	}
+	if length != x86_64.RCX {
+		g.p.MOVQ(length, x86_64.RCX)
+	}
+	emitFastCopyX64(g.p, g.newLabel)
 }
 
 func (g *encGenX64) emitLoadEncStackBase(dst x86_64.Register64) {
@@ -249,6 +321,7 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
 		p.ADDQ(int64(4), x86_64.RBX)
 	case eWriteStr:
+		lNoCopy := g.newLabel("wsnc")
 		lCopy := g.newLabel("wscopy")
 		lAfter := g.newLabel("wsafter")
 		lRes := g.newLabel("wsres")
@@ -264,7 +337,13 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.TESTQ(x86_64.RCX, x86_64.RCX)
 		p.JZ(lAfter)
 		p.CMPQ(int64(4096), x86_64.RCX)
-		p.JB(lCopy)
+		p.JAE(lNoCopy)
+		p.Link(lCopy)
+		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RDI)
+		p.ADDQ(x86_64.RCX, x86_64.RBX)
+		g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+		p.JMP(lAfter)
+		p.Link(lNoCopy)
 		p.CMPQ(int64(0), xPtr(x86_64.R15, vm.EncOffHasNoCopy))
 		p.JE(lCopy)
 		p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.EncOffArg1))
@@ -272,11 +351,6 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		g.emitVMExit(vm.ExitWriteNoCopy, lRes)
 		p.Link(lRes)
 		g.emitLoadCtx()
-		p.JMP(lAfter)
-		p.Link(lCopy)
-		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RDI)
-		p.ADDQ(x86_64.RCX, x86_64.RBX)
-		g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
 		p.Link(lAfter)
 	case eWritePrimSlice:
 		lNil := g.newLabel("psnil")
@@ -313,6 +387,54 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.ADDQ(x86_64.RDX, x86_64.RBX)
 		if in.iv == 1 {
 			g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+		} else if in.iv == 8 {
+			// 2x unrolled 8-byte BSWAPQ loop.
+			lLoop2 := g.newLabel("ps8_2")
+			lTail1 := g.newLabel("ps8_1")
+			p.CMPQ(int64(2), x86_64.RCX)
+			p.JB(lTail1)
+			p.Link(lLoop2)
+			p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
+			p.MOVQ(xPtr(x86_64.RSI, 8), x86_64.RDX)
+			p.BSWAPQ(x86_64.RAX)
+			p.BSWAPQ(x86_64.RDX)
+			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+			p.MOVQ(x86_64.RDX, xPtr(x86_64.RDI, 8))
+			p.ADDQ(int64(16), x86_64.RSI)
+			p.ADDQ(int64(16), x86_64.RDI)
+			p.SUBQ(int64(2), x86_64.RCX)
+			p.CMPQ(int64(2), x86_64.RCX)
+			p.JAE(lLoop2)
+			p.Link(lTail1)
+			p.TESTQ(x86_64.RCX, x86_64.RCX)
+			p.JZ(lDone)
+			p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
+			p.BSWAPQ(x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
+		} else if in.iv == 4 && in.aux == 0 {
+			// 2x unrolled 4-byte BSWAPL loop.
+			lLoop2 := g.newLabel("ps4_2")
+			lTail1 := g.newLabel("ps4_1")
+			p.CMPQ(int64(2), x86_64.RCX)
+			p.JB(lTail1)
+			p.Link(lLoop2)
+			p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+			p.MOVL(xPtr(x86_64.RSI, 4), x86_64.EDX)
+			p.BSWAPL(x86_64.EAX)
+			p.BSWAPL(x86_64.EDX)
+			p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
+			p.MOVL(x86_64.EDX, xPtr(x86_64.RDI, 4))
+			p.ADDQ(int64(8), x86_64.RSI)
+			p.ADDQ(int64(8), x86_64.RDI)
+			p.SUBQ(int64(2), x86_64.RCX)
+			p.CMPQ(int64(2), x86_64.RCX)
+			p.JAE(lLoop2)
+			p.Link(lTail1)
+			p.TESTQ(x86_64.RCX, x86_64.RCX)
+			p.JZ(lDone)
+			p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
 		} else {
 			p.Link(lLoop)
 			switch {
@@ -322,24 +444,12 @@ func (g *encGenX64) emitInstr(in encInstr) {
 				p.MOVW(x86_64.AX, xPtr(x86_64.RDI, 0))
 				p.ADDQ(int64(2), x86_64.RSI)
 				p.ADDQ(int64(2), x86_64.RDI)
-			case in.iv == 4 && in.aux == 0:
-				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
-				p.BSWAPL(x86_64.EAX)
-				p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(4), x86_64.RSI)
-				p.ADDQ(int64(4), x86_64.RDI)
 			case in.iv == 4 && in.aux == 1:
 				p.MOVL(xPtr(x86_64.RSI, 0), x86_64.EAX)
 				p.BSWAPL(x86_64.EAX)
 				p.MOVL(x86_64.EAX, xPtr(x86_64.RDI, 0))
 				p.ADDQ(int64(8), x86_64.RSI)
 				p.ADDQ(int64(4), x86_64.RDI)
-			case in.iv == 8:
-				p.MOVQ(xPtr(x86_64.RSI, 0), x86_64.RAX)
-				p.BSWAPQ(x86_64.RAX)
-				p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
-				p.ADDQ(int64(8), x86_64.RSI)
-				p.ADDQ(int64(8), x86_64.RDI)
 			}
 			p.SUBQ(int64(1), x86_64.RCX)
 			p.JNZ(lLoop)
@@ -680,31 +790,16 @@ func (g *decGenX64) emitAppendPtrWrite(srcFlag uint32, srcOffReg x86_64.Register
 }
 
 func (g *decGenX64) emitInlineCopy(dst, src, length x86_64.Register64) {
-	p := g.p
-	l8 := g.newLabel("dcp8")
-	l1 := g.newLabel("dcp1")
-	lDone := g.newLabel("dcpdone")
-	p.TESTQ(length, length)
-	p.JZ(lDone)
-	p.Link(l8)
-	p.CMPQ(int64(8), length)
-	p.JB(l1)
-	p.MOVQ(xPtr(src, 0), x86_64.RAX)
-	p.MOVQ(x86_64.RAX, xPtr(dst, 0))
-	p.ADDQ(int64(8), src)
-	p.ADDQ(int64(8), dst)
-	p.SUBQ(int64(8), length)
-	p.JMP(l8)
-	p.Link(l1)
-	p.TESTQ(length, length)
-	p.JZ(lDone)
-	p.MOVB(xPtr(src, 0), x86_64.AL)
-	p.MOVB(x86_64.AL, xPtr(dst, 0))
-	p.ADDQ(int64(1), src)
-	p.ADDQ(int64(1), dst)
-	p.SUBQ(int64(1), length)
-	p.JNZ(l1)
-	p.Link(lDone)
+	if dst != x86_64.RDI {
+		g.p.MOVQ(dst, x86_64.RDI)
+	}
+	if src != x86_64.RSI {
+		g.p.MOVQ(src, x86_64.RSI)
+	}
+	if length != x86_64.RCX {
+		g.p.MOVQ(length, x86_64.RCX)
+	}
+	emitFastCopyX64(g.p, g.newLabel)
 }
 
 func (g *decGenX64) emitLoadDecStackBase(dst x86_64.Register64) {
