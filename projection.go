@@ -268,9 +268,14 @@ type projEface struct {
 // buf into val (a non-nil pointer to a Thrift struct), skipping all unselected
 // fields with zero heap allocations.
 //
+// By default, projected strings and binary slices may refer to buf. Keep buf
+// unchanged and out of reuse until those values are no longer used. Use
+// WithMaskCopy when the caller needs to reuse buf while keeping the result.
+//
 // When mask has early-exit enabled (default), decoding stops immediately once
 // all masked fields have been extracted, avoiding scanning the remainder of
-// large payloads.
+// large payloads. The returned count is the wire offset where scanning stops.
+// Use WithFullFrameScan when the caller needs the complete struct length.
 func DecodeProjected(buf []byte, val interface{}, mask *FieldMask) (int, error) {
 	if mask == nil {
 		return 0, errProjNilMask
