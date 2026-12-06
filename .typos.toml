@@ -3,9 +3,13 @@
 [files]
 extend-exclude = ["go.mod", "go.sum", "fuzz/go.mod", "fuzz/go.sum"]
 
+[default]
+extend-ignore-re = ['\bAB-BA\b']
+
 [default.extend-words]
 Pn = "Pn"
 worl = "worl"
 typ = "typ"
 SCAP = "SCAP"
+SHLL = "SHLL"
 nd = "nd"
