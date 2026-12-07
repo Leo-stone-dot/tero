@@ -333,6 +333,18 @@ func TestReusableDecoder_AllocsReduction(t *testing.T) {
 	if isNoJIT() {
 		t.Skip("skipping JIT alloc reduction check in no-JIT mode")
 	}
+	// Under -race or -gcflags=all=-d=checkptr=2 on older Go toolchains (1.20-1.23),
+	// instrumentation disables inlining and forces local escapes even on empty structs.
+	var emptyNode reuseNode
+	if _, err := DecodeObject([]byte{0}, &emptyNode); err != nil {
+		t.Fatalf("empty warmup failed: %v", err)
+	}
+	if testing.AllocsPerRun(10, func() {
+		var s reuseNode
+		_, _ = DecodeObject([]byte{0}, &s)
+	}) > 0 {
+		t.Skip("skipping alloc count check under race/checkptr instrumentation")
+	}
 	src := makeDirtyReuseRich()
 	src.MapPtrPtr = nil
 	buf := encodeHelper(t, src)

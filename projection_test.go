@@ -288,7 +288,7 @@ func TestDecodeProjected_NestedSubMask_MultiLevel(t *testing.T) {
 	// 1-level value sub-mask (InlineSub is non-pointer projSub) + TailID forces scan through InlineSub.
 	maskVal := NewFieldMask([]uint16{255}, WithSubMask(2, NewFieldMask([]uint16{1})))
 	var outVal projEnvelope
-	consumed, err = DecodeProjected(buf, &outVal, maskVal)
+	_, err = DecodeProjected(buf, &outVal, maskVal)
 	assert.Nil(t, err)
 	assert.Equal(t, int32(201), outVal.InlineSub.Code)
 	assert.Equal(t, "", outVal.InlineSub.Msg)
@@ -508,6 +508,42 @@ func TestDecodeProjected_FullFrameScan_DuplicateFieldsAndMapKeys(t *testing.T) {
 	assert.Equal(t, "v2-last", outDup.Base.Extra["trace_id"])
 	assert.Equal(t, 1, len(outDup.Base.Extra))
 	assert.Equal(t, int64(200), outDup.TailID)
+	// Duplicate map field in the same frame under WithFullFrameScan():
+	// first occurrence has {"selected":"first"}, second has {"other":"last"}.
+	// Last-write-wins requires the whole map field to be replaced so "selected" is absent.
+	var dupMapFieldWire []byte
+	// Field 1 (map<string,string>): {"selected":"first"}
+	dupMapFieldWire = append(dupMapFieldWire, byte(defs.T_map), 0, 1, byte(defs.T_string), byte(defs.T_string), 0, 0, 0, 1)
+	dupMapFieldWire = append(dupMapFieldWire, 0, 0, 0, 8)
+	dupMapFieldWire = append(dupMapFieldWire, "selected"...)
+	dupMapFieldWire = append(dupMapFieldWire, 0, 0, 0, 5)
+	dupMapFieldWire = append(dupMapFieldWire, "first"...)
+	// Field 1 repeated (map<string,string>): {"other":"last"}
+	dupMapFieldWire = append(dupMapFieldWire, byte(defs.T_map), 0, 1, byte(defs.T_string), byte(defs.T_string), 0, 0, 0, 1)
+	dupMapFieldWire = append(dupMapFieldWire, 0, 0, 0, 5)
+	dupMapFieldWire = append(dupMapFieldWire, "other"...)
+	dupMapFieldWire = append(dupMapFieldWire, 0, 0, 0, 4)
+	dupMapFieldWire = append(dupMapFieldWire, "last"...)
+	dupMapFieldWire = append(dupMapFieldWire, 0) // STOP
+
+	type dupMapFieldStruct struct {
+		Extra map[string]string `thrift:"extra,1" frugal:"1,default,map<string:string>"`
+	}
+	var fullDupMap dupMapFieldStruct
+	fullMapConsumed, err := DecodeObject(dupMapFieldWire, &fullDupMap)
+	assert.Nil(t, err)
+	_, fullHasSelected := fullDupMap.Extra["selected"]
+	assert.True(t, !fullHasSelected)
+	assert.Equal(t, "last", fullDupMap.Extra["other"])
+
+	dupMapMask := NewFieldMask(nil, WithMapKeys(1, "selected"), WithFullFrameScan())
+	var projDupMap dupMapFieldStruct
+	projMapConsumed, err := DecodeProjected(dupMapFieldWire, &projDupMap, dupMapMask)
+	assert.Nil(t, err)
+	assert.Equal(t, fullMapConsumed, projMapConsumed)
+	_, projHasSelected := projDupMap.Extra["selected"]
+	assert.True(t, !projHasSelected, "second map field occurrence must overwrite prior selected key")
+	assert.Equal(t, 0, len(projDupMap.Extra))
 }
 
 func TestDecodeProjected_NestedAndMapCopyMode(t *testing.T) {

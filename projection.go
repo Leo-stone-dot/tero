@@ -723,6 +723,13 @@ func decodeProjMapStrStr(buf []byte, pos int, dst unsafe.Pointer, pf *projField,
 	pos += 6
 
 	wantLen := len(wantKeys)
+	mapSlot := (*map[string]string)(dst)
+	m := *mapSlot
+	if len(m) > 0 {
+		for k := range m {
+			delete(m, k)
+		}
+	}
 	if wantLen == 0 {
 		if earlyExit {
 			return pos, nil
@@ -755,9 +762,6 @@ func decodeProjMapStrStr(buf []byte, pos int, dst unsafe.Pointer, pf *projField,
 		}
 		return pos, nil
 	}
-
-	mapSlot := (*map[string]string)(dst)
-	m := *mapSlot
 
 	// Fast path for single-key lookup (e.g. trace/routing header):
 	// hoist key & length outside loop so mismatches reject in 1 integer compare.
