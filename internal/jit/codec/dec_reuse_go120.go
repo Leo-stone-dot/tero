@@ -33,9 +33,10 @@ func clearSlice[T any](s []T) {
 	}
 }
 
-func clearReflectMap(mv reflect.Value) {
+func clearReflectMap(mv reflect.Value) bool {
 	iter := mv.MapRange()
 	for iter.Next() {
 		mv.SetMapIndex(iter.Key(), reflect.Value{})
 	}
+	return mv.Len() == 0
 }

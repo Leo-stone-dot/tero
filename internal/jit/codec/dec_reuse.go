@@ -48,6 +48,7 @@ type mapBucket struct {
 
 type sliceItem struct {
 	data unsafe.Pointer
+	end  uintptr
 	cap  int
 }
 
@@ -146,13 +147,50 @@ func (s *reuseStash) popMap(rt uintptr) unsafe.Pointer {
 	return nil
 }
 
-func (s *reuseStash) pushSlice(elemRT uintptr, data unsafe.Pointer, c int) {
+func sliceByteEnd(data unsafe.Pointer, c int, elemSize uintptr) (uintptr, bool) {
+	if data == nil || c <= 0 || elemSize == 0 {
+		return 0, false
+	}
+	start := uintptr(data)
+	span := uintptr(c) * elemSize
+	if span/elemSize != uintptr(c) || start+span < start {
+		return 0, false
+	}
+	return start + span, true
+}
+
+func (s *reuseStash) overlapsSlice(data unsafe.Pointer, c int, elemSize uintptr) bool {
+	if s.totalSlices == 0 {
+		return false
+	}
+	end, ok := sliceByteEnd(data, c, elemSize)
+	if !ok {
+		return true
+	}
+	start := uintptr(data)
+	for i := range s.slices {
+		items := s.slices[i].items
+		for j := range items {
+			it := items[j]
+			if uintptr(it.data) < end && start < it.end {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *reuseStash) pushSlice(elemRT uintptr, data unsafe.Pointer, c int, elemSize uintptr) {
 	if s.totalSlices >= maxStashSlices || c <= 0 || data == nil {
+		return
+	}
+	end, ok := sliceByteEnd(data, c, elemSize)
+	if !ok {
 		return
 	}
 	for i := range s.slices {
 		if s.slices[i].elemRT == elemRT {
-			s.slices[i].items = append(s.slices[i].items, sliceItem{data: data, cap: c})
+			s.slices[i].items = append(s.slices[i].items, sliceItem{data: data, end: end, cap: c})
 			s.totalSlices++
 			return
 		}
@@ -160,7 +198,7 @@ func (s *reuseStash) pushSlice(elemRT uintptr, data unsafe.Pointer, c int) {
 	if len(s.slices) >= maxStashBuckets {
 		return
 	}
-	s.slices = append(s.slices, sliceBucket{elemRT: elemRT, items: []sliceItem{{data: data, cap: c}}})
+	s.slices = append(s.slices, sliceBucket{elemRT: elemRT, items: []sliceItem{{data: data, end: end, cap: c}}})
 	s.totalSlices++
 }
 
@@ -355,6 +393,7 @@ type reuseField struct {
 	kind      reuseFieldKind
 	ft        reflect.Type
 	elemKey   uintptr
+	elemSize  uintptr
 	sliceKind reuseSliceKind
 	mapInfo   *reuseMapInfo
 	subPlan   *reusePlan
@@ -563,10 +602,11 @@ func buildReusePlanLocked(vt reflect.Type) *reusePlan {
 				continue // bump-allocated from noscanSlab; not popped from stash
 			}
 			rf := reuseField{
-				offset:  f.Offset,
-				kind:    reuseFieldSlice,
-				ft:      ft,
-				elemKey: rtypeKey(elem),
+				offset:   f.Offset,
+				kind:     reuseFieldSlice,
+				ft:       ft,
+				elemKey:  rtypeKey(elem),
+				elemSize: elem.Size(),
 			}
 			switch {
 			case elem.Kind() == reflect.String && elem.PkgPath() == "":
@@ -625,11 +665,11 @@ func clearAndPushStrSlice(v []string, stash *reuseStash) {
 		return
 	}
 	data := unsafe.Pointer(unsafe.SliceData(v))
-	if data == nil || !stash.markSeen(data) {
+	if data == nil || !stash.markSeen(data) || stash.overlapsSlice(data, c, unsafe.Sizeof("")) {
 		return
 	}
 	clearSlice(v)
-	stash.pushSlice(stringElemKey, data, c)
+	stash.pushSlice(stringElemKey, data, c, unsafe.Sizeof(""))
 }
 
 //go:noinline
@@ -824,7 +864,7 @@ func harvestMap(mi *reuseMapInfo, raw unsafe.Pointer, stash *reuseStash, depth i
 			}
 		}
 		if keepMap {
-			clearReflectMap(mv)
+			keepMap = clearReflectMap(mv)
 		}
 		if !stash.mapIterBusy {
 			stash.tmpPtr = nil
@@ -878,7 +918,7 @@ func harvestFields(plan *reusePlan, base unsafe.Pointer, stash *reuseStash, dept
 			if hdr.cap <= 0 || hdr.data == nil || !stash.markSeen(hdr.data) {
 				continue
 			}
-			keepSlice := stash.totalSlices < maxStashSlices
+			keepSlice := stash.totalSlices < maxStashSlices && !stash.overlapsSlice(hdr.data, hdr.cap, f.elemSize)
 			switch f.sliceKind {
 			case reuseSliceNoscan:
 				// Noscan elements contain 0 GC pointers and ExitAllocSlice overwrites [0:cnt].
@@ -949,7 +989,7 @@ func harvestFields(plan *reusePlan, base unsafe.Pointer, stash *reuseStash, dept
 				}
 			}
 			if keepSlice {
-				stash.pushSlice(f.elemKey, hdr.data, hdr.cap)
+				stash.pushSlice(f.elemKey, hdr.data, hdr.cap, f.elemSize)
 			}
 		case reuseFieldPtrStruct:
 			subPtr := *(*unsafe.Pointer)(fieldPtr)

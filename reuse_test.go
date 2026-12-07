@@ -17,6 +17,7 @@
 package frugal
 
 import (
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -327,23 +328,73 @@ func TestReusableDecoder_AliasedAndCyclic(t *testing.T) {
 	if head.Val != 0 || head.Next != nil {
 		t.Fatalf("deep chain not zeroed: %+v", head)
 	}
+	// 3. Partially overlapping slices sharing a backing array at different offsets.
+	type overlapPair struct {
+		A []string `frugal:"1,optional,list<string>"`
+		B []string `frugal:"2,optional,list<string>"`
+	}
+	backing := []string{"x0", "x1", "x2", "x3"}
+	ovDst := &overlapPair{
+		A: backing[0:2],
+		B: backing[1:3],
+	}
+	ovWire := encodeHelper(t, &overlapPair{
+		A: []string{"a0", "a1"},
+		B: []string{"b0", "b1"},
+	})
+	if _, err := dec.DecodeObject(ovWire, ovDst); err != nil {
+		t.Fatalf("ReusableDecoder.DecodeObject overlapping slices failed: %v", err)
+	}
+	if !reflect.DeepEqual(ovDst.A, []string{"a0", "a1"}) || !reflect.DeepEqual(ovDst.B, []string{"b0", "b1"}) {
+		t.Fatalf("overlapping slices corrupted: A=%v B=%v", ovDst.A, ovDst.B)
+	}
+
+	// Reverse order: B (higher offset) first, A (lower offset) second.
+	backing2 := []string{"y0", "y1", "y2", "y3"}
+	ovDst2 := &overlapPair{
+		A: backing2[1:3],
+		B: backing2[0:2],
+	}
+	if _, err := dec.DecodeObject(ovWire, ovDst2); err != nil {
+		t.Fatalf("ReusableDecoder.DecodeObject reverse overlapping slices failed: %v", err)
+	}
+	if !reflect.DeepEqual(ovDst2.A, []string{"a0", "a1"}) || !reflect.DeepEqual(ovDst2.B, []string{"b0", "b1"}) {
+		t.Fatalf("reverse overlapping slices corrupted: A=%v B=%v", ovDst2.A, ovDst2.B)
+	}
+
+	// 4. Float map with NaN key across two consecutive frames (Go 1.20 clearReflectMap safety).
+	type floatMapBox struct {
+		M map[float64]int32 `frugal:"1,optional,map<double:i32>"`
+	}
+	nanFrame := encodeHelper(t, &floatMapBox{
+		M: map[float64]int32{
+			math.NaN(): 9,
+			1.75:       11,
+		},
+	})
+	cleanFrame := encodeHelper(t, &floatMapBox{
+		M: map[float64]int32{
+			2.5: 22,
+		},
+	})
+	fDst := new(floatMapBox)
+	if _, err := dec.DecodeObject(nanFrame, fDst); err != nil {
+		t.Fatalf("ReusableDecoder.DecodeObject NaN frame failed: %v", err)
+	}
+	if len(fDst.M) != 2 {
+		t.Fatalf("expected 2 entries in NaN frame, got %d (%v)", len(fDst.M), fDst.M)
+	}
+	if _, err := dec.DecodeObject(cleanFrame, fDst); err != nil {
+		t.Fatalf("ReusableDecoder.DecodeObject post-NaN frame failed: %v", err)
+	}
+	if len(fDst.M) != 1 || fDst.M[2.5] != 22 {
+		t.Fatalf("stale NaN key leaked across frames: got %v, want map[2.5:22]", fDst.M)
+	}
 }
 
 func TestReusableDecoder_AllocsReduction(t *testing.T) {
 	if isNoJIT() {
 		t.Skip("skipping JIT alloc reduction check in no-JIT mode")
-	}
-	// Under -race or -gcflags=all=-d=checkptr=2 on older Go toolchains (1.20-1.23),
-	// instrumentation disables inlining and forces local escapes even on empty structs.
-	var emptyNode reuseNode
-	if _, err := DecodeObject([]byte{0}, &emptyNode); err != nil {
-		t.Fatalf("empty warmup failed: %v", err)
-	}
-	if testing.AllocsPerRun(10, func() {
-		var s reuseNode
-		_, _ = DecodeObject([]byte{0}, &s)
-	}) > 0 {
-		t.Skip("skipping alloc count check under race/checkptr instrumentation")
 	}
 	src := makeDirtyReuseRich()
 	src.MapPtrPtr = nil

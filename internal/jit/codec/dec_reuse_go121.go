@@ -28,6 +28,7 @@ func clearSlice[T any](s []T) {
 	clear(s)
 }
 
-func clearReflectMap(mv reflect.Value) {
+func clearReflectMap(mv reflect.Value) bool {
 	mv.Clear()
+	return true
 }
