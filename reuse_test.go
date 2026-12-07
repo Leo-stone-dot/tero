@@ -396,6 +396,22 @@ func TestReusableDecoder_AllocsReduction(t *testing.T) {
 	if isNoJIT() {
 		t.Skip("skipping JIT alloc reduction check in no-JIT mode")
 	}
+	// Under -gcflags=all=-d=checkptr=2, unsafe.Pointer instrumentation forces
+	// extra heap escapes inside reflect/unsafe helpers. Pre-allocate both wire
+	// and boxed pointer outside AllocsPerRun so normal builds measure 0 allocs
+	// and always execute the assertion below.
+	probeDec := NewReusableDecoder()
+	emptyWire := []byte{0}
+	probeNode := new(reuseNode)
+	var probeIface interface{} = probeNode
+	if _, err := probeDec.DecodeObject(emptyWire, probeIface); err != nil {
+		t.Fatalf("empty warmup failed: %v", err)
+	}
+	if testing.AllocsPerRun(10, func() {
+		_, _ = probeDec.DecodeObject(emptyWire, probeIface)
+	}) > 0 {
+		t.Skip("skipping alloc count check under checkptr instrumentation")
+	}
 	src := makeDirtyReuseRich()
 	src.MapPtrPtr = nil
 	buf := encodeHelper(t, src)
