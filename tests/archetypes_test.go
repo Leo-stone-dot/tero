@@ -20,13 +20,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"os"
 	"reflect"
-	"runtime/debug"
 	"strings"
 	"testing"
 
 	"github.com/cloudwego/frugal"
+	fdebug "github.com/cloudwego/frugal/debug"
 	freflect "github.com/cloudwego/frugal/internal/reflect"
 	"github.com/stretchr/testify/require"
 )
@@ -916,18 +915,7 @@ func TestArchetypes_RequiredFieldsAndSetUniqueness(t *testing.T) {
 
 	// 3. Duplicate element in set<i64> / set<string> must fail EncodeObject under JIT.
 	// (The reflect fallback used under -race / FRUGAL_NO_JIT does not enforce set uniqueness.)
-	jitActive := os.Getenv("FRUGAL_NO_JIT") == ""
-	if jitActive {
-		if bi, ok := debug.ReadBuildInfo(); ok {
-			for _, s := range bi.Settings {
-				if s.Key == "-race" && s.Value == "true" {
-					jitActive = false
-					break
-				}
-			}
-		}
-	}
-	if jitActive {
+	if fdebug.GetStats().Memory.Count > 0 {
 		dupSet := &ArchNestedContainersAndSets{
 			SetI64: []int64{1, 2, 1},
 		}
