@@ -47,6 +47,7 @@ const (
 	ExitReqBitmapMark = 29
 	ExitReqBitmapChk  = 30
 	ExitFlushStrSlab  = 31
+	ExitAllocLargeStr = 32
 )
 
 // Error codes passed via EncodeCtx.ErrCode / DecodeCtx.ErrCode on ExitError.

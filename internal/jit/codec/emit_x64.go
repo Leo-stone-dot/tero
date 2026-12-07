@@ -44,7 +44,7 @@ var (
 )
 
 // emitSIMDBswapX64 byte-swaps RCX elements of elemSize (2, 4, or 8 bytes)
-// from RSI to RDI using SSSE3 PSHUFB (32B/iter) when available + scalar tail.
+// from RSI to RDI using SSSE3 PSHUFB (32B/iter + 16B tail) when available + scalar tail.
 // Clobbers RAX, RDX, RSI, RDI, RCX, XMM0, XMM1, XMM2.
 func emitSIMDBswapX64(p *x86_64.Program, newLabel func(string) *x86_64.Label, elemSize int64) {
 	lTail := newLabel("bs_tail")
@@ -52,6 +52,7 @@ func emitSIMDBswapX64(p *x86_64.Program, newLabel func(string) *x86_64.Label, el
 
 	if x64HasSSSE3 {
 		elemsPer32 := int64(32 / elemSize)
+		elemsPer16 := int64(16 / elemSize)
 		var maskPtr uintptr
 		switch elemSize {
 		case 8:
@@ -62,10 +63,13 @@ func emitSIMDBswapX64(p *x86_64.Program, newLabel func(string) *x86_64.Label, el
 			maskPtr = uintptr(unsafe.Pointer(&x64BswapMask16[0]))
 		}
 		lVec := newLabel("bs_vec")
-		p.CMPQ(elemsPer32, x86_64.RCX)
+		lTail16 := newLabel("bs_tail16")
+		p.CMPQ(elemsPer16, x86_64.RCX)
 		p.JB(lTail)
 		p.MOVQ(maskPtr, x86_64.RAX)
 		p.MOVDQU(xPtr(x86_64.RAX, 0), x86_64.XMM2)
+		p.CMPQ(elemsPer32, x86_64.RCX)
+		p.JB(lTail16)
 		p.Link(lVec)
 		p.MOVDQU(xPtr(x86_64.RSI, 0), x86_64.XMM0)
 		p.MOVDQU(xPtr(x86_64.RSI, 16), x86_64.XMM1)
@@ -78,6 +82,16 @@ func emitSIMDBswapX64(p *x86_64.Program, newLabel func(string) *x86_64.Label, el
 		p.SUBQ(elemsPer32, x86_64.RCX)
 		p.CMPQ(elemsPer32, x86_64.RCX)
 		p.JAE(lVec)
+
+		p.Link(lTail16)
+		p.CMPQ(elemsPer16, x86_64.RCX)
+		p.JB(lTail)
+		p.MOVDQU(xPtr(x86_64.RSI, 0), x86_64.XMM0)
+		p.PSHUFB(x86_64.XMM2, x86_64.XMM0)
+		p.MOVDQU(x86_64.XMM0, xPtr(x86_64.RDI, 0))
+		p.ADDQ(int64(16), x86_64.RSI)
+		p.ADDQ(int64(16), x86_64.RDI)
+		p.SUBQ(elemsPer16, x86_64.RCX)
 	}
 
 	p.Link(lTail)
@@ -487,6 +501,53 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.BSWAPL(x86_64.EAX)
 		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, int32(g.bufOff)))
 		g.bufOff += 4
+	case eWriteFieldScalarAt:
+		wireSize := int64(in.aux)
+		if wireSize == 5 { // enum: 4B wire from low 32 bits of Go int64
+			wireSize = 4
+		}
+		fieldOff := g.wpOff + in.iv
+		if !fitsInt32(fieldOff) {
+			g.flushWP()
+			fieldOff = in.iv
+		}
+		if !fitsInt32(g.bufOff + 3 + wireSize) {
+			g.flushBuf()
+		}
+		tag := int64(uint32(in.uv) & 0xff)
+		id := int64((uint32(in.uv) >> 8) & 0xffff)
+		hdr24 := tag | (((id >> 8) & 0xff) << 8) | ((id & 0xff) << 16)
+		bo := int32(g.bufOff)
+		var srcReg x86_64.Register64
+		var srcDisp int32
+		if fitsInt32(fieldOff) {
+			srcReg = x86_64.R8
+			srcDisp = int32(fieldOff)
+		} else {
+			p.MOVQ(fieldOff, x86_64.RDX)
+			p.ADDQ(x86_64.R8, x86_64.RDX)
+			srcReg = x86_64.RDX
+			srcDisp = 0
+		}
+		p.MOVL(hdr24, xSib(x86_64.R12, x86_64.RBX, 1, bo))
+		switch wireSize {
+		case 1:
+			p.MOVB(xPtr(srcReg, srcDisp), x86_64.AL)
+			p.MOVB(x86_64.AL, xSib(x86_64.R12, x86_64.RBX, 1, bo+3))
+		case 2:
+			p.MOVW(xPtr(srcReg, srcDisp), x86_64.AX)
+			p.ROLW(8, x86_64.AX)
+			p.MOVW(x86_64.AX, xSib(x86_64.R12, x86_64.RBX, 1, bo+3))
+		case 4:
+			p.MOVL(xPtr(srcReg, srcDisp), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, bo+3))
+		case 8:
+			p.MOVQ(xPtr(srcReg, srcDisp), x86_64.RAX)
+			p.BSWAPQ(x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xSib(x86_64.R12, x86_64.RBX, 1, bo+3))
+		}
+		g.bufOff += 3 + wireSize
 	case eWriteStr:
 		g.flushBuf()
 		if !fitsInt32(g.wpOff + 8) {
@@ -1147,8 +1208,24 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			g.emitAppendPtrWrite(vm.SrcBuf, x86_64.ESI)
 			p.JMP(lDone)
 		} else {
+			lCheckSlab := g.newLabel("dschk")
+			lLargeRes := g.newLabel("dslres")
 			lHas := g.newLabel("dshas")
 			lRel := g.newLabel("dsrel")
+			p.CMPQ(int64(defaultSlabSize/2), x86_64.RCX)
+			p.JBE(lCheckSlab)
+			p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArg0))
+			if isBin {
+				p.MOVQ(int64(1), xPtr(x86_64.R15, vm.DecOffArg1))
+			} else {
+				p.MOVQ(int64(0), xPtr(x86_64.R15, vm.DecOffArg1))
+			}
+			g.emitVMExit(vm.ExitAllocLargeStr, lLargeRes)
+			p.Link(lLargeRes)
+			g.emitLoadCtx()
+			p.JMP(lDone)
+
+			p.Link(lCheckSlab)
 			p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RSI)
 			p.LEAQ(xSib(x86_64.RSI, x86_64.RCX, 1, 0), x86_64.RDX)
 			p.CMPQ(xPtr(x86_64.R15, vm.DecOffSlabCap), x86_64.RDX)
@@ -1220,6 +1297,18 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.TESTQ(x86_64.RCX, x86_64.RCX)
 		p.JZ(lZero)
 
+		lCheckSlabPtr := g.newLabel("dspchk")
+		lLargePtrRes := g.newLabel("dsplres")
+		p.CMPQ(int64(defaultSlabSize/2), x86_64.RCX)
+		p.JBE(lCheckSlabPtr)
+		p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArg0))
+		p.MOVQ(int64(2), xPtr(x86_64.R15, vm.DecOffArg1))
+		g.emitVMExit(vm.ExitAllocLargeStr, lLargePtrRes)
+		p.Link(lLargePtrRes)
+		g.emitLoadCtx()
+		p.JMP(lDone)
+
+		p.Link(lCheckSlabPtr)
 		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RSI)
 		p.LEAQ(xSib(x86_64.RSI, x86_64.RCX, 1, 0), x86_64.RDX)
 		p.CMPQ(xPtr(x86_64.R15, vm.DecOffSlabCap), x86_64.RDX)

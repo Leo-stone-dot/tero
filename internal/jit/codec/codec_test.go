@@ -712,3 +712,86 @@ func TestCycle14_AMD64EmitDisassembly(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, decoded, 100)
 }
+
+func TestCycle15_AMD64SIMDDisassembly(t *testing.T) {
+	origSSSE3 := x64HasSSSE3
+	x64HasSSSE3 = true
+	defer func() { x64HasSSSE3 = origSSSE3 }()
+
+	type simdAndBatchStruct struct {
+		B    bool       `frugal:"1,default,bool"`
+		I8   int8       `frugal:"2,default,i8"`
+		I16  int16      `frugal:"3,default,i16"`
+		I32  int32      `frugal:"4,default,i32"`
+		I64  int64      `frugal:"5,default,i64"`
+		F64  float64    `frugal:"6,default,double"`
+		En   testEnum   `frugal:"7,default,testEnum"`
+		LI16 []int16    `frugal:"8,default,list<i16>"`
+		LI32 []int32    `frugal:"9,default,list<i32>"`
+		LI64 []int64    `frugal:"10,default,list<i64>"`
+		LF64 []float64  `frugal:"11,default,list<double>"`
+		LEn  []testEnum `frugal:"12,default,list<testEnum>"`
+		Str  string     `frugal:"13,default,string"`
+		Bin  []byte     `frugal:"14,default,binary"`
+		PStr *string    `frugal:"15,optional,string"`
+	}
+
+	st := reflect.TypeOf(simdAndBatchStruct{})
+	encIR, _, err := compileEncoderIR(st, opts.GetDefaultOptions())
+	require.NoError(t, err)
+
+	var seenFusedScalar int
+	for _, in := range encIR.ins {
+		if in.op == eWriteFieldScalarAt {
+			seenFusedScalar++
+		}
+	}
+	require.Equal(t, 7, seenFusedScalar, "expected all 7 consecutive scalars to use eWriteFieldScalarAt")
+
+	encCode, err := emitEncoderAMD64(encIR)
+	require.NoError(t, err)
+	require.NotEmpty(t, encCode)
+
+	var encMovdqu, encPshufb int
+	for off := 0; off < len(encCode); {
+		inst, err := x86asm.Decode(encCode[off:], 64)
+		require.NoError(t, err, "invalid x86-64 encoder encoding at offset %d", off)
+		require.Greater(t, inst.Len, 0)
+		switch inst.Op {
+		case x86asm.MOVDQU:
+			encMovdqu++
+		case x86asm.PSHUFB:
+			encPshufb++
+		}
+		off += inst.Len
+	}
+	// 4 SIMD slice types (i16, i32, i64, f64) * 3 PSHUFB (2 in 32B loop + 1 in 16B tail) = 12 PSHUFB.
+	require.Equal(t, 12, encPshufb, "expected 12 PSHUFB instructions in AMD64 encoder")
+	require.GreaterOrEqual(t, encMovdqu, 24, "expected MOVDQU loads/stores in AMD64 encoder")
+
+	decIR, _, err := compileDecoderIR(st, opts.GetDefaultOptions())
+	require.NoError(t, err)
+	decCode, err := emitDecoderAMD64(decIR)
+	require.NoError(t, err)
+	require.NotEmpty(t, decCode)
+
+	var decMovdqu, decPshufb int
+	// Stop before trailing dense jump table if any: decode until we've seen all PSHUFBs and valid instructions.
+	for off := 0; off < len(decCode); {
+		inst, err := x86asm.Decode(decCode[off:], 64)
+		if err != nil {
+			// Trailing jump table data after code epilogue.
+			break
+		}
+		require.Greater(t, inst.Len, 0)
+		switch inst.Op {
+		case x86asm.MOVDQU:
+			decMovdqu++
+		case x86asm.PSHUFB:
+			decPshufb++
+		}
+		off += inst.Len
+	}
+	require.Equal(t, 12, decPshufb, "expected 12 PSHUFB instructions in AMD64 decoder")
+	require.GreaterOrEqual(t, decMovdqu, 24, "expected MOVDQU loads/stores in AMD64 decoder")
+}

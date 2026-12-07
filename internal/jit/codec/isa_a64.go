@@ -337,6 +337,22 @@ func (a *a64Asm) sturh(rt, rn a64Reg, off int32) {
 	a.emit(0x78000000 | ((uint32(off) & 0x1ff) << 12) | (uint32(rn) << 5) | uint32(rt))
 }
 
+// sturw emits STUR Wt, [Xn, #simm9] (unscaled signed 9-bit byte offset).
+func (a *a64Asm) sturw(rt, rn a64Reg, off int32) {
+	if off < -256 || off > 255 {
+		panic("asm_arm64: sturw offset out of range")
+	}
+	a.emit(0xb8000000 | ((uint32(off) & 0x1ff) << 12) | (uint32(rn) << 5) | uint32(rt))
+}
+
+// stur emits STUR Xt, [Xn, #simm9] (unscaled signed 9-bit byte offset).
+func (a *a64Asm) stur(rt, rn a64Reg, off int32) {
+	if off < -256 || off > 255 {
+		panic("asm_arm64: stur offset out of range")
+	}
+	a.emit(0xf8000000 | ((uint32(off) & 0x1ff) << 12) | (uint32(rn) << 5) | uint32(rt))
+}
+
 // ldurh emits LDURH Wt, [Xn, #simm9] (unscaled signed 9-bit byte offset).
 func (a *a64Asm) ldurh(rt, rn a64Reg, off int32) {
 	if off < -256 || off > 255 {

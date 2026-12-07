@@ -135,18 +135,19 @@ func (g *encGenA64) emitVMExit(exitCode uint64, resumeLbl int) {
 	g.a.ret()
 }
 
-// emitInlineCopy copies lenReg bytes from srcReg to dstReg (clobbers aX4..aX7, advances src/dst/len).
 // emitSIMDBswapA64 byte-swaps cnt elements of elemSize (2, 4, or 8 bytes)
-// from src to dst using ARM64 NEON 32B/iter (V0, V1) + scalar tail.
+// from src to dst using ARM64 NEON 32B/iter + 16B tail (V0, V1) + scalar tail.
 // Mutates dst, src, cnt; clobbers aX4, aX7, V0, V1.
 func emitSIMDBswapA64(a *a64Asm, dst, src, cnt a64Reg, elemSize int64) {
 	elemsPer32 := uint64(32 / elemSize)
+	elemsPer16 := uint64(16 / elemSize)
 	lVec := a.newLabel()
+	lTail16 := a.newLabel()
 	lTail := a.newLabel()
 	lDone := a.newLabel()
 
 	a.cmpImm(cnt, elemsPer32, aX7)
-	a.bCond(aLO, lTail)
+	a.bCond(aLO, lTail16)
 	a.bind(lVec)
 	a.ldrq(0, src, 0)
 	a.ldrq(1, src, 16)
@@ -168,6 +169,23 @@ func emitSIMDBswapA64(a *a64Asm, dst, src, cnt a64Reg, elemSize int64) {
 	a.subImm(cnt, cnt, int64(elemsPer32), aX7)
 	a.cmpImm(cnt, elemsPer32, aX7)
 	a.bCond(aHS, lVec)
+
+	a.bind(lTail16)
+	a.cmpImm(cnt, elemsPer16, aX7)
+	a.bCond(aLO, lTail)
+	a.ldrq(0, src, 0)
+	switch elemSize {
+	case 8:
+		a.rev64v16b(0, 0)
+	case 4:
+		a.rev32v16b(0, 0)
+	case 2:
+		a.rev16v16b(0, 0)
+	}
+	a.strq(0, dst, 0)
+	a.addImm(src, src, 16, aX7)
+	a.addImm(dst, dst, 16, aX7)
+	a.subImm(cnt, cnt, int64(elemsPer16), aX7)
 
 	a.bind(lTail)
 	a.cbz(cnt, lDone)
@@ -198,43 +216,96 @@ func emitSIMDBswapA64(a *a64Asm, dst, src, cnt a64Reg, elemSize int64) {
 	a.bind(lDone)
 }
 
+// emitInlineCopyA64 copies lenReg bytes from srcReg to dstReg using ARM64 NEON
+// 32B/iter + 16B/8B/4B/1B tails. Clobbers aX4, aX7, V0, V1; mutates dst/src/len.
+func emitInlineCopyA64(a *a64Asm, dstReg, srcReg, lenReg a64Reg) {
+	lLoop32 := a.newLabel()
+	lTail16 := a.newLabel()
+	lTail8 := a.newLabel()
+	lTail4 := a.newLabel()
+	lByte := a.newLabel()
+	lDone := a.newLabel()
+
+	a.cbz(lenReg, lDone)
+	a.cmpImm(lenReg, 32, aX7)
+	a.bCond(aLO, lTail16)
+	a.bind(lLoop32)
+	a.ldrq(0, srcReg, 0)
+	a.ldrq(1, srcReg, 16)
+	a.strq(0, dstReg, 0)
+	a.strq(1, dstReg, 16)
+	a.addImm(srcReg, srcReg, 32, aX7)
+	a.addImm(dstReg, dstReg, 32, aX7)
+	a.subImm(lenReg, lenReg, 32, aX7)
+	a.cmpImm(lenReg, 32, aX7)
+	a.bCond(aHS, lLoop32)
+
+	a.bind(lTail16)
+	a.cmpImm(lenReg, 16, aX7)
+	a.bCond(aLO, lTail8)
+	a.ldrq(0, srcReg, 0)
+	a.strq(0, dstReg, 0)
+	a.addImm(srcReg, srcReg, 16, aX7)
+	a.addImm(dstReg, dstReg, 16, aX7)
+	a.subImm(lenReg, lenReg, 16, aX7)
+
+	a.bind(lTail8)
+	a.cmpImm(lenReg, 8, aX7)
+	a.bCond(aLO, lTail4)
+	a.ldr(aX4, srcReg, 0)
+	a.str(aX4, dstReg, 0)
+	a.addImm(srcReg, srcReg, 8, aX7)
+	a.addImm(dstReg, dstReg, 8, aX7)
+	a.subImm(lenReg, lenReg, 8, aX7)
+
+	a.bind(lTail4)
+	a.cbz(lenReg, lDone)
+	a.cmpImm(lenReg, 4, aX7)
+	a.bCond(aLO, lByte)
+	a.ldrw(aX4, srcReg, 0)
+	a.strw(aX4, dstReg, 0)
+	a.addImm(srcReg, srcReg, 4, aX7)
+	a.addImm(dstReg, dstReg, 4, aX7)
+	a.subImm(lenReg, lenReg, 4, aX7)
+
+	a.bind(lByte)
+	a.cbz(lenReg, lDone)
+	a.ldrb(aX4, srcReg, 0)
+	a.strb(aX4, dstReg, 0)
+	a.addImm(srcReg, srcReg, 1, aX7)
+	a.addImm(dstReg, dstReg, 1, aX7)
+	a.subImm(lenReg, lenReg, 1, aX7)
+	a.b(lByte)
+
+	a.bind(lDone)
+}
+
 func (g *encGenA64) emitInlineCopy(dstReg, srcReg, lenReg a64Reg) {
-	lLoop8 := g.a.newLabel()
-	lTail := g.a.newLabel()
-	lByte := g.a.newLabel()
-	lDone := g.a.newLabel()
+	emitInlineCopyA64(&g.a, dstReg, srcReg, lenReg)
+}
 
-	g.a.cbz(lenReg, lDone)
-	g.a.bind(lLoop8)
-	g.a.cmpImm(lenReg, 8, aX7)
-	g.a.bCond(aLO, lTail)
-	g.a.ldr(aX4, srcReg, 0)
-	g.a.str(aX4, dstReg, 0)
-	g.a.addImm(srcReg, srcReg, 8, aX7)
-	g.a.addImm(dstReg, dstReg, 8, aX7)
-	g.a.subImm(lenReg, lenReg, 8, aX7)
-	g.a.b(lLoop8)
-
-	g.a.bind(lTail)
-	g.a.cbz(lenReg, lDone)
-	g.a.cmpImm(lenReg, 4, aX7)
-	g.a.bCond(aLO, lByte)
-	g.a.ldrw(aX4, srcReg, 0)
-	g.a.strw(aX4, dstReg, 0)
-	g.a.addImm(srcReg, srcReg, 4, aX7)
-	g.a.addImm(dstReg, dstReg, 4, aX7)
-	g.a.subImm(lenReg, lenReg, 4, aX7)
-
-	g.a.bind(lByte)
-	g.a.cbz(lenReg, lDone)
-	g.a.ldrb(aX4, srcReg, 0)
-	g.a.strb(aX4, dstReg, 0)
-	g.a.addImm(srcReg, srcReg, 1, aX7)
-	g.a.addImm(dstReg, dstReg, 1, aX7)
-	g.a.subImm(lenReg, lenReg, 1, aX7)
-	g.a.b(lByte)
-
-	g.a.bind(lDone)
+// emitLoadScalarAt loads size (1,2,4,8) bytes from [e64WP + off] into dstReg.
+// Clobbers aX5, aX7 if off cannot be encoded as a scaled unsigned immediate.
+func (g *encGenA64) emitLoadScalarAt(dstReg a64Reg, size, off int64) {
+	base := e64WP
+	immOff := uint32(0)
+	maxOff := int64(4095) * size
+	if off >= 0 && off <= maxOff && off&(size-1) == 0 {
+		immOff = uint32(off)
+	} else if off != 0 {
+		g.a.addImm(aX5, e64WP, off, aX7)
+		base = aX5
+	}
+	switch size {
+	case 1:
+		g.a.ldrb(dstReg, base, immOff)
+	case 2:
+		g.a.ldrh(dstReg, base, immOff)
+	case 4:
+		g.a.ldrw(dstReg, base, immOff)
+	case 8:
+		g.a.ldr(dstReg, base, immOff)
+	}
 }
 
 func (g *encGenA64) emitInstr(in encInstr) {
@@ -312,6 +383,36 @@ func (g *encGenA64) emitInstr(in encInstr) {
 		g.a.rev32(aX1, aX1)
 		g.a.strwReg(aX1, e64BUF, e64POS)
 		g.a.addImm(e64POS, e64POS, 4, aX2)
+	case eWriteFieldScalarAt:
+		wireSize := int64(in.aux)
+		if wireSize == 5 { // enum: 4B wire from low 32 bits of Go int64
+			wireSize = 4
+		}
+		tag := uint64(uint32(in.uv) & 0xff)
+		id := uint64((uint32(in.uv) >> 8) & 0xffff)
+		hdr24 := tag | (((id >> 8) & 0xff) << 8) | ((id & 0xff) << 16)
+		g.emitLoadScalarAt(aX1, wireSize, in.iv)
+		g.a.addReg(aX2, e64BUF, e64POS)
+		g.a.movImm(aX3, hdr24)
+		switch wireSize {
+		case 1:
+			g.a.lslImm(aX1, aX1, 24)
+			g.a.orrReg(aX3, aX3, aX1)
+			g.a.strw(aX3, aX2, 0)
+		case 2:
+			g.a.rev16(aX1, aX1)
+			g.a.strw(aX3, aX2, 0)
+			g.a.sturh(aX1, aX2, 3)
+		case 4:
+			g.a.rev32(aX1, aX1)
+			g.a.strw(aX3, aX2, 0)
+			g.a.sturw(aX1, aX2, 3)
+		case 8:
+			g.a.rev64(aX1, aX1)
+			g.a.strw(aX3, aX2, 0)
+			g.a.stur(aX1, aX2, 3)
+		}
+		g.a.addImm(e64POS, e64POS, 3+wireSize, aX3)
 	case eWriteStr:
 		// Load src = [WP+0], len = [WP+8].
 		lDoCopy := g.a.newLabel()
@@ -769,44 +870,9 @@ func (g *decGenA64) emitStoreScalarAt(valReg a64Reg, goSize, off int64) {
 	}
 }
 
-// emitInlineCopy copies lenReg bytes from srcReg to dstReg (clobbers aX4..aX7).
+// emitInlineCopy copies lenReg bytes from srcReg to dstReg (clobbers aX4, aX7, V0, V1).
 func (g *decGenA64) emitInlineCopy(dstReg, srcReg, lenReg a64Reg) {
-	lLoop8 := g.a.newLabel()
-	lTail := g.a.newLabel()
-	lByte := g.a.newLabel()
-	lDone := g.a.newLabel()
-
-	g.a.cbz(lenReg, lDone)
-	g.a.bind(lLoop8)
-	g.a.cmpImm(lenReg, 8, aX7)
-	g.a.bCond(aLO, lTail)
-	g.a.ldr(aX4, srcReg, 0)
-	g.a.str(aX4, dstReg, 0)
-	g.a.addImm(srcReg, srcReg, 8, aX7)
-	g.a.addImm(dstReg, dstReg, 8, aX7)
-	g.a.subImm(lenReg, lenReg, 8, aX7)
-	g.a.b(lLoop8)
-
-	g.a.bind(lTail)
-	g.a.cbz(lenReg, lDone)
-	g.a.cmpImm(lenReg, 4, aX7)
-	g.a.bCond(aLO, lByte)
-	g.a.ldrw(aX4, srcReg, 0)
-	g.a.strw(aX4, dstReg, 0)
-	g.a.addImm(srcReg, srcReg, 4, aX7)
-	g.a.addImm(dstReg, dstReg, 4, aX7)
-	g.a.subImm(lenReg, lenReg, 4, aX7)
-
-	g.a.bind(lByte)
-	g.a.cbz(lenReg, lDone)
-	g.a.ldrb(aX4, srcReg, 0)
-	g.a.strb(aX4, dstReg, 0)
-	g.a.addImm(srcReg, srcReg, 1, aX7)
-	g.a.addImm(dstReg, dstReg, 1, aX7)
-	g.a.subImm(lenReg, lenReg, 1, aX7)
-	g.a.b(lByte)
-
-	g.a.bind(lDone)
+	emitInlineCopyA64(&g.a, dstReg, srcReg, lenReg)
 }
 
 // emitLoadDecStackBase loads active DecFrame stack base into dst (deriving inline stack from d64CTX if StackPtr==0).
@@ -984,7 +1050,25 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.emitAppendPtrWrite(vm.SrcBuf, aX2)
 			g.a.b(lDone)
 		} else {
+			lCheckSlab := g.a.newLabel()
 			lHasSlab := g.a.newLabel()
+			g.a.cmpImm(aX1, defaultSlabSize/2, aX7)
+			g.a.bCond(aLS, lCheckSlab)
+			// Large string/binary (> 2 KiB): exact-size direct alloc without disturbing slab.buf.
+			g.a.str(aX1, d64CTX, vm.DecOffArg0)
+			if isBin {
+				g.a.movImm(aX5, 1)
+			} else {
+				g.a.movImm(aX5, 0)
+			}
+			g.a.str(aX5, d64CTX, vm.DecOffArg1)
+			lLargeResume := g.a.newLabel()
+			g.emitVMExit(vm.ExitAllocLargeStr, lLargeResume)
+			g.a.bind(lLargeResume)
+			g.emitLoadCtx()
+			g.a.b(lDone)
+
+			g.a.bind(lCheckSlab)
 			g.a.addReg(aX4, d64SPOS, aX1)
 			g.a.cmpReg(aX4, d64SCAP)
 			g.a.bCond(aLS, lHasSlab)
@@ -1060,6 +1144,20 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.bCond(aHI, g.lEOF)
 		g.a.cbz(aX1, lZero)
 
+		// Large *string (> 2 KiB): exact-size direct alloc without disturbing slab.buf.
+		lCheckSlabPtr := g.a.newLabel()
+		g.a.cmpImm(aX1, defaultSlabSize/2, aX7)
+		g.a.bCond(aLS, lCheckSlabPtr)
+		g.a.str(aX1, d64CTX, vm.DecOffArg0)
+		g.a.movImm(aX7, 2)
+		g.a.str(aX7, d64CTX, vm.DecOffArg1)
+		lLargePtrResume := g.a.newLabel()
+		g.emitVMExit(vm.ExitAllocLargeStr, lLargePtrResume)
+		g.a.bind(lLargePtrResume)
+		g.emitLoadCtx()
+		g.a.b(lDone)
+
+		g.a.bind(lCheckSlabPtr)
 		// Check noscan slab capacity for len bytes.
 		g.a.addReg(aX6, d64SPOS, aX1)
 		g.a.cmpReg(aX6, d64SCAP)

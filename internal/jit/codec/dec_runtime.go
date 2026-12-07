@@ -641,6 +641,49 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			syncStrSlabCtx(ctx, slab)
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
+		case vm.ExitAllocLargeStr:
+			n := int(ctx.Arg0)
+			kind := ctx.Arg1 // 0=string, 1=[]byte, 2=*string
+			src := buf[ctx.IC+4 : ctx.IC+4+int64(n)]
+			dst := unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff))
+			if slab.reusable {
+				slab.ensure(n, 1)
+				slabBase = unsafe.Pointer(unsafe.SliceData(slab.buf))
+				p := unsafe.Add(slabBase, uintptr(slab.pos))
+				copy(slab.buf[slab.pos:slab.pos+n], src)
+				slab.pos += n
+				ctx.SlabPtr = uintptr(slabBase)
+				ctx.SlabPos = int64(slab.pos)
+				ctx.SlabCap = int64(len(slab.buf))
+				switch kind {
+				case 0:
+					*(*string)(dst) = unsafe.String((*byte)(p), n)
+				case 1:
+					*(*[]byte)(dst) = unsafe.Slice((*byte)(p), n)
+				case 2:
+					slot := (*string)(slab.allocStrSlot())
+					*slot = unsafe.String((*byte)(p), n)
+					*(*unsafe.Pointer)(dst) = unsafe.Pointer(slot)
+					syncStrSlabCtx(ctx, slab)
+				}
+			} else {
+				cp := make([]byte, n)
+				copy(cp, src)
+				switch kind {
+				case 0:
+					*(*string)(dst) = unsafe.String(unsafe.SliceData(cp), n)
+				case 1:
+					*(*[]byte)(dst) = cp
+				case 2:
+					slot := (*string)(slab.allocStrSlot())
+					*slot = unsafe.String(unsafe.SliceData(cp), n)
+					*(*unsafe.Pointer)(dst) = unsafe.Pointer(slot)
+					syncStrSlabCtx(ctx, slab)
+				}
+			}
+			ctx.IC += 4 + int64(n)
+			pc = prog.entryPC + uintptr(ctx.ResumeOff)
+
 		case vm.ExitDerefAlloc:
 			dd := &prog.derefTypes[ctx.Arg0]
 			dst := (*unsafe.Pointer)(unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff)))

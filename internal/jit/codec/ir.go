@@ -463,9 +463,10 @@ const (
 	eWriteByte      // write 1 byte Iv
 	eWriteHdr       // write 3 bytes: Tag(Uv), ID(Iv) big-endian
 	eWriteZero32    // write 4 zero bytes (nil map/list length = 0)
-	eWriteScalar    // write Iv (1,2,4,8) bytes from *WP big-endian
-	eWriteEnum      // write 4 low bytes of *int64(WP) big-endian
-	eWriteStr       // write 4B len + bytes for string/binary at WP (handles NocopyWriter)
+	eWriteScalar        // write Iv (1,2,4,8) bytes from *WP big-endian
+	eWriteEnum          // write 4 low bytes of *int64(WP) big-endian
+	eWriteFieldScalarAt // fused 3B header (Uv=tag|(id<<8)) + BE scalar from WP+Iv (Aux=1,2,4,8 or 5=enum)
+	eWriteStr           // write 4B len + bytes for string/binary at WP (handles NocopyWriter)
 	eWritePrimSlice // write 5B header + primitive slice (Uv=tag, Iv=elemSize: 1,2,4,8; Flag=isEnum, Flag2=uniqueKind+1)
 	eSeek           // WP += Iv
 	ePush           // push WP onto EncFrame stack
@@ -948,18 +949,70 @@ func (c *encCompiler) encodeItem(sp int, vt *defs.Type, startpc int) {
 	c.ir.pin(jEnd)
 }
 
+func encDirectScalarInfo(fv defs.Field) (wireSize int32, isEnum int32, ok bool) {
+	if fv.Default.IsValid() && fv.Spec == defs.Optional {
+		return 0, 0, false
+	}
+	switch fv.Type.T {
+	case defs.T_bool, defs.T_i8:
+		return 1, 0, true
+	case defs.T_i16:
+		return 2, 0, true
+	case defs.T_i32:
+		return 4, 0, true
+	case defs.T_i64, defs.T_double:
+		return 8, 0, true
+	case defs.T_enum:
+		return 4, 1, true
+	}
+	return 0, 0, false
+}
+
 func (c *encCompiler) encodeStruct(sp int, vt *defs.Type, startpc int) {
 	fvs, err := defs.ResolveFields(vt.S)
 	if err != nil {
 		panic(err)
 	}
 	curOff := int64(0)
-	for _, fv := range fvs {
+	for i := 0; i < len(fvs); {
+		// Fuse runs of unconditional fixed-size scalar fields with a single eSizeCheck
+		// and direct-offset eWriteFieldScalarAt (zero eSeek, fused header+value write).
+		runEnd := i
+		totalBytes := int64(0)
+		for runEnd < len(fvs) {
+			ws, _, ok := encDirectScalarInfo(fvs[runEnd])
+			if !ok {
+				break
+			}
+			totalBytes += 3 + int64(ws)
+			runEnd++
+		}
+		if runEnd > i {
+			c.ir.emit(encInstr{op: eSizeCheck, iv: totalBytes})
+			for k := i; k < runEnd; k++ {
+				fv := fvs[k]
+				ws, isEnum, _ := encDirectScalarInfo(fv)
+				aux := ws
+				if isEnum == 1 {
+					aux = 5
+				}
+				c.ir.emit(encInstr{
+					op:  eWriteFieldScalarAt,
+					uv:  int32(uint32(fv.Type.Tag()) | (uint32(fv.ID) << 8)),
+					aux: aux,
+					iv:  int64(fv.F) - curOff,
+				})
+			}
+			i = runEnd
+			continue
+		}
+		fv := fvs[i]
 		if delta := int64(fv.F) - curOff; delta != 0 {
 			c.ir.emit(encInstr{op: eSeek, iv: delta})
 			curOff = int64(fv.F)
 		}
 		c.encodeField(sp+1, fv, startpc)
+		i++
 	}
 	if curOff != 0 {
 		c.ir.emit(encInstr{op: eSeek, iv: -curOff})
@@ -1127,6 +1180,12 @@ func optimizeEncIR(ir *encIR) {
 				written += 4
 			case eWriteScalar:
 				written += ir.ins[j].iv
+			case eWriteFieldScalarAt:
+				ws := int64(ir.ins[j].aux)
+				if ws == 5 {
+					ws = 4
+				}
+				written += 3 + ws
 			case eSizeCheck:
 				req := written + ir.ins[j].iv
 				if req > math.MaxInt32 {
