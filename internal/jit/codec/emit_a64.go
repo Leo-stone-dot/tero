@@ -733,6 +733,42 @@ func (g *decGenA64) emitAppendPtrWrite(srcFlag uint32, srcOffReg a64Reg) {
 	g.a.str(aX10, d64CTX, vm.DecOffWriteLen)
 }
 
+// emitAppendPtrWriteReg is like emitAppendPtrWrite but takes srcFlag in a register.
+// Clobbers aX10..aX12 (must not alias srcFlagReg or srcOffReg).
+func (g *decGenA64) emitAppendPtrWriteReg(srcFlagReg, srcOffReg a64Reg) {
+	g.a.ldr(aX10, d64CTX, vm.DecOffWriteLen)
+	g.a.addImm(aX11, d64CTX, vm.DecOffInlineWrites, aX12)
+	g.a.lslImm(aX12, aX10, 4) // wlen * 16
+	g.a.addReg(aX11, aX11, aX12)
+	g.a.str(d64OBJ, aX11, vm.PtrWriteObjIdx)
+	g.a.strw(srcFlagReg, aX11, vm.PtrWriteSrcFlag)
+	g.a.strw(srcOffReg, aX11, vm.PtrWriteSrcOff)
+	g.a.addImm(aX10, aX10, 1, aX12)
+	g.a.str(aX10, d64CTX, vm.DecOffWriteLen)
+}
+
+// emitStoreScalarAt stores valReg (goSize=1,2,4,8) at [d64WP + off]. Clobbers aX5, aX7 if off is out of range.
+func (g *decGenA64) emitStoreScalarAt(valReg a64Reg, goSize, off int64) {
+	base := d64WP
+	immOff := uint32(0)
+	if off >= 0 && off%goSize == 0 && off/goSize < 4096 {
+		immOff = uint32(off)
+	} else {
+		g.a.addImm(aX5, d64WP, off, aX7)
+		base = aX5
+	}
+	switch goSize {
+	case 1:
+		g.a.strb(valReg, base, immOff)
+	case 2:
+		g.a.strh(valReg, base, immOff)
+	case 4:
+		g.a.strw(valReg, base, immOff)
+	case 8:
+		g.a.str(valReg, base, immOff)
+	}
+}
+
 // emitInlineCopy copies lenReg bytes from srcReg to dstReg (clobbers aX4..aX7).
 func (g *decGenA64) emitInlineCopy(dstReg, srcReg, lenReg a64Reg) {
 	lLoop8 := g.a.newLabel()
@@ -827,6 +863,32 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.sxtw(aX1, aX1)
 		g.a.str(aX1, d64WP, 0)
 		g.a.addImm(d64IC, d64IC, 4, aX2)
+	case dScalarAt:
+		wireSize := int64(in.uv)
+		goSize := wireSize
+		if in.aux == 1 {
+			goSize = 8
+		}
+		g.emitCheckAvail(wireSize)
+		switch {
+		case wireSize == 1:
+			g.a.ldrbReg(aX1, d64BUF, d64IC)
+		case wireSize == 2:
+			g.a.ldrhReg(aX1, d64BUF, d64IC)
+			g.a.rev16(aX1, aX1)
+		case wireSize == 4 && in.aux == 0:
+			g.a.ldrwReg(aX1, d64BUF, d64IC)
+			g.a.rev32(aX1, aX1)
+		case wireSize == 4 && in.aux == 1:
+			g.a.ldrwReg(aX1, d64BUF, d64IC)
+			g.a.rev32(aX1, aX1)
+			g.a.sxtw(aX1, aX1)
+		case wireSize == 8:
+			g.a.ldrReg(aX1, d64BUF, d64IC)
+			g.a.rev64(aX1, aX1)
+		}
+		g.emitStoreScalarAt(aX1, goSize, in.iv)
+		g.a.addImm(d64IC, d64IC, wireSize, aX2)
 	case dScalarPtr:
 		// Allocate aligned scalar from noscan slab + decode + PtrWrite. Zero VM-Exit on fast path!
 		goSize := in.iv
@@ -961,6 +1023,84 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		} else {
 			g.emitAppendPtrWrite(vm.SrcNil, aXZR)
 		}
+		g.a.bind(lDone)
+	case dStrPtr:
+		// Inline zero-VM-exit *string decode: allocates bytes in noscanSlab and string header slot in StrSlab.
+		lRetry := g.a.newLabel()
+		lHasStrSlot := g.a.newLabel()
+		lZero := g.a.newLabel()
+		lHasSlab := g.a.newLabel()
+		lDone := g.a.newLabel()
+		g.a.bind(lRetry)
+		g.emitCheckAvail(4)
+		g.emitCheckWriteCap(lRetry)
+		// Ensure StrSlab has 16 bytes for the string header slot.
+		g.a.ldr(aX5, d64CTX, vm.DecOffStrSlabPos)
+		g.a.ldr(aX6, d64CTX, vm.DecOffStrSlabCap)
+		g.a.addImm(aX4, aX5, 16, aX7)
+		g.a.cmpReg(aX4, aX6)
+		g.a.bCond(aLS, lHasStrSlot)
+		lReloadStr := g.a.newLabel()
+		g.emitVMExit(vm.ExitFlushStrSlab, lReloadStr)
+		g.a.bind(lReloadStr)
+		g.emitLoadCtx()
+		g.a.b(lRetry)
+
+		g.a.bind(lHasStrSlot)
+		// Peek 4B BE length into aX1 (signed int32 -> int64).
+		g.a.ldrwReg(aX1, d64BUF, d64IC)
+		g.a.rev32(aX1, aX1)
+		g.a.sxtw(aX1, aX1)
+		g.a.cmpImm(aX1, 0, aX7)
+		g.a.bCond(aLT, g.lOverErr)
+		// Check IC + 4 + len <= BLEN.
+		g.a.addImm(aX2, d64IC, 4, aX7)
+		g.a.addReg(aX3, aX2, aX1)
+		g.a.cmpReg(aX3, d64BLEN)
+		g.a.bCond(aHI, g.lEOF)
+		g.a.cbz(aX1, lZero)
+
+		// Check noscan slab capacity for len bytes.
+		g.a.addReg(aX6, d64SPOS, aX1)
+		g.a.cmpReg(aX6, d64SCAP)
+		g.a.bCond(aLS, lHasSlab)
+		g.a.str(aX1, d64CTX, vm.DecOffArg0)
+		g.a.movImm(aX7, 1)
+		g.a.str(aX7, d64CTX, vm.DecOffArg1)
+		lReloadSlab := g.a.newLabel()
+		g.emitVMExit(vm.ExitFlushSlab, lReloadSlab)
+		g.a.bind(lReloadSlab)
+		g.emitLoadCtx()
+		g.a.b(lRetry)
+
+		g.a.bind(lHasSlab)
+		// Commit StrSlabPos += 16 and store string len at [StrSlabPtr + slotOff + 8].
+		g.a.str(aX4, d64CTX, vm.DecOffStrSlabPos)
+		g.a.ldr(aX7, d64CTX, vm.DecOffStrSlabPtr)
+		g.a.addReg(aX7, aX7, aX5)
+		g.a.str(aX1, aX7, 8)
+		// Encode SrcFlag = ((slotOff >> 4) << 8) | SrcStrSlot = (slotOff << 4) | SrcStrSlot.
+		g.a.lslImm(aX5, aX5, 4)
+		g.a.addImm(aX5, aX5, int64(vm.SrcStrSlot), aX7)
+		g.a.mov(aX8, d64SPOS) // saved slabOff
+		g.a.mov(d64SPOS, aX6) // advance SlabPos
+		g.emitAppendPtrWriteReg(aX5, aX8)
+		g.a.addReg(aX9, d64BUF, aX2)   // src = BufPtr + IC + 4
+		g.a.addReg(aX10, d64SLAB, aX8) // dst = SlabPtr + slabOff
+		g.a.mov(d64IC, aX3)            // advance IC past string body
+		g.emitInlineCopy(aX10, aX9, aX1)
+		g.a.b(lDone)
+
+		// Zero-length *string ("").
+		g.a.bind(lZero)
+		g.a.str(aX4, d64CTX, vm.DecOffStrSlabPos)
+		g.a.ldr(aX7, d64CTX, vm.DecOffStrSlabPtr)
+		g.a.addReg(aX7, aX7, aX5)
+		g.a.str(aXZR, aX7, 8)
+		g.a.addImm(d64IC, d64IC, 4, aX7)
+		g.a.lslImm(aX5, aX5, 4)
+		g.a.addImm(aX5, aX5, int64(vm.SrcStrSlotEmpty), aX7)
+		g.emitAppendPtrWriteReg(aX5, aXZR)
 		g.a.bind(lDone)
 	case dPrimList:
 		// 5B header (tag + BE cnt) + inline noscan slab alloc + tight native decode loop!
@@ -1179,6 +1319,10 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.ldrhReg(d64FID, d64BUF, d64IC)
 		g.a.rev16(d64FID, d64FID)
 		g.a.addImm(d64IC, d64IC, 2, aX7)
+	case dBatchCheck:
+		g.a.addImm(aX1, d64IC, in.iv, aX7)
+		g.a.cmpReg(aX1, d64BLEN)
+		g.a.bCond(aHI, g.lbl[in.to])
 	case dExpectHdr:
 		// Speculative 3B header check (page-boundary safe: check IC+3 <= BLEN before loading).
 		g.a.addImm(aX1, d64IC, 3, aX7)
@@ -1193,6 +1337,47 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.cmpImm(aX3, idBE, aX7)
 		g.a.bCond(aNE, g.lbl[in.to])
 		g.a.mov(d64IC, aX1)
+	case dExpectScalarAt:
+		// Batch-checked 3B header check + scalar decode directly to [d64WP + in.iv].
+		tag := uint64(in.uv) & 0xff
+		fid := uint64(uint32(in.uv) >> 8)
+		idBE := ((fid & 0xff) << 8) | ((fid >> 8) & 0xff)
+		wireSize := int64(in.aux)
+		isEnum := false
+		if in.aux == 5 {
+			wireSize = 4
+			isEnum = true
+		}
+		goSize := wireSize
+		if isEnum {
+			goSize = 8
+		}
+		g.a.addReg(aX2, d64BUF, d64IC)
+		g.a.ldrb(aX3, aX2, 0)
+		g.a.cmpImm(aX3, tag, aX7)
+		g.a.bCond(aNE, g.lbl[in.to])
+		g.a.ldurh(aX3, aX2, 1)
+		g.a.cmpImm(aX3, idBE, aX7)
+		g.a.bCond(aNE, g.lbl[in.to])
+		switch {
+		case wireSize == 1:
+			g.a.ldrb(aX1, aX2, 3)
+		case wireSize == 2:
+			g.a.ldurh(aX1, aX2, 3)
+			g.a.rev16(aX1, aX1)
+		case wireSize == 4 && !isEnum:
+			g.a.ldurw(aX1, aX2, 3)
+			g.a.rev32(aX1, aX1)
+		case wireSize == 4 && isEnum:
+			g.a.ldurw(aX1, aX2, 3)
+			g.a.rev32(aX1, aX1)
+			g.a.sxtw(aX1, aX1)
+		case wireSize == 8:
+			g.a.ldur(aX1, aX2, 3)
+			g.a.rev64(aX1, aX1)
+		}
+		g.emitStoreScalarAt(aX1, goSize, in.iv)
+		g.a.addImm(d64IC, d64IC, 3+wireSize, aX7)
 	case dExpectStop:
 		// Speculative 1B tSTOP (0x00) check.
 		g.a.addImm(aX1, d64IC, 1, aX7)
@@ -1266,6 +1451,42 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.movImm(aX2, uint64(in.uv))
 		g.a.str(aX2, d64CTX, vm.DecOffArg0)
 		g.a.str(aX1, d64CTX, vm.DecOffArg1) // remaining bitmask
+		g.a.str(aXZR, d64CTX, vm.DecOffArg2)
+		g.a.movImm(aX3, vm.ErrMissingRequired)
+		g.a.str(aX3, d64CTX, vm.DecOffErrCode)
+		g.a.b(g.lErrOut)
+		g.a.bind(lOk)
+	case dReqWideInit:
+		g.a.movImm(aX1, uint64(in.iv))
+		g.a.str(aX1, d64CTX, vm.DecOffReqBits+uint32(in.uv)*8)
+	case dReqWideMark:
+		off := vm.DecOffReqBits + uint32(in.uv)*8
+		g.a.ldr(aX1, d64CTX, off)
+		g.a.movImm(aX2, uint64(1)<<uint(in.iv))
+		g.a.bicReg(aX1, aX1, aX2)
+		g.a.str(aX1, d64CTX, off)
+	case dReqWideCheck:
+		numWords := int(in.aux)
+		lOk := g.a.newLabel()
+		g.a.ldr(aX1, d64CTX, vm.DecOffReqBits)
+		for w := 1; w < numWords; w++ {
+			g.a.ldr(aX2, d64CTX, vm.DecOffReqBits+uint32(w)*8)
+			g.a.orrReg(aX1, aX1, aX2)
+		}
+		g.a.cbz(aX1, lOk)
+		lFound := g.a.newLabel()
+		for w := 0; w < numWords; w++ {
+			g.a.ldr(aX1, d64CTX, vm.DecOffReqBits+uint32(w)*8)
+			g.a.movImm(aX4, uint64(w))
+			if w < numWords-1 {
+				g.a.cbnz(aX1, lFound)
+			}
+		}
+		g.a.bind(lFound)
+		g.a.movImm(aX2, uint64(in.uv))
+		g.a.str(aX2, d64CTX, vm.DecOffArg0)
+		g.a.str(aX1, d64CTX, vm.DecOffArg1)
+		g.a.str(aX4, d64CTX, vm.DecOffArg2)
 		g.a.movImm(aX3, vm.ErrMissingRequired)
 		g.a.str(aX3, d64CTX, vm.DecOffErrCode)
 		g.a.b(g.lErrOut)

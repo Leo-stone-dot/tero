@@ -624,3 +624,91 @@ func TestSpeculativeFallthroughDecode(t *testing.T) {
 		require.Equal(t, sVal, *sp)
 	}
 }
+
+func TestCycle14_AMD64EmitDisassembly(t *testing.T) {
+	// Verify AMD64 codegen produces valid x86-64 machine code for all Cycle 14 IR ops:
+	// dStrPtr, dBatchCheck, dExpectScalarAt, dScalarAt, dReqWideInit, dReqWideMark, dReqWideCheck.
+	fields := make([]reflect.StructField, 70)
+	for i := 0; i < 68; i++ {
+		var ft reflect.Type
+		var tag string
+		switch i % 7 {
+		case 0:
+			ft, tag = reflect.TypeOf(false), "bool"
+		case 1:
+			ft, tag = reflect.TypeOf(int8(0)), "i8"
+		case 2:
+			ft, tag = reflect.TypeOf(int16(0)), "i16"
+		case 3:
+			ft, tag = reflect.TypeOf(int32(0)), "i32"
+		case 4:
+			ft, tag = reflect.TypeOf(int64(0)), "i64"
+		case 5:
+			ft, tag = reflect.TypeOf(float64(0)), "double"
+		default:
+			ft, tag = reflect.TypeOf(testEnum(0)), "testEnum"
+		}
+		fields[i] = reflect.StructField{
+			Name: "F" + string(rune('A'+i/26)) + string(rune('A'+i%26)),
+			Type: ft,
+			Tag:  reflect.StructTag("frugal:\"" + string(rune('0'+(i+1)/10)) + string(rune('0'+(i+1)%10)) + ",required," + tag + "\""),
+		}
+	}
+	fields[68] = reflect.StructField{
+		Name: "SP1",
+		Type: reflect.TypeOf((*string)(nil)),
+		Tag:  `frugal:"69,optional,string"`,
+	}
+	fields[69] = reflect.StructField{
+		Name: "SP2",
+		Type: reflect.TypeOf((*string)(nil)),
+		Tag:  `frugal:"70,optional,string"`,
+	}
+	st := reflect.StructOf(fields)
+	ir, _, err := compileDecoderIR(st, opts.GetDefaultOptions())
+	require.NoError(t, err)
+
+	var seenStrPtr, seenBatch, seenExpectScalar, seenScalarAt, seenWideInit, seenWideMark, seenWideCheck bool
+	for _, in := range ir.ins {
+		switch in.op {
+		case dStrPtr:
+			seenStrPtr = true
+		case dBatchCheck:
+			seenBatch = true
+		case dExpectScalarAt:
+			seenExpectScalar = true
+		case dScalarAt:
+			seenScalarAt = true
+		case dReqWideInit:
+			seenWideInit = true
+		case dReqWideMark:
+			seenWideMark = true
+		case dReqWideCheck:
+			seenWideCheck = true
+		}
+	}
+	require.True(t, seenStrPtr, "expected dStrPtr in IR")
+	require.True(t, seenBatch, "expected dBatchCheck in IR")
+	require.True(t, seenExpectScalar, "expected dExpectScalarAt in IR")
+	require.True(t, seenScalarAt, "expected dScalarAt in IR")
+	require.True(t, seenWideInit, "expected dReqWideInit in IR")
+	require.True(t, seenWideMark, "expected dReqWideMark in IR")
+	require.True(t, seenWideCheck, "expected dReqWideCheck in IR")
+
+	code, err := emitDecoderAMD64(ir)
+	require.NoError(t, err)
+	require.NotEmpty(t, code)
+
+	// Disassemble up to the trailing jump tables (everything before first RET-padded table,
+	// checking at least the first 100 instructions decode cleanly as valid x86-64).
+	off := 0
+	decoded := 0
+	for off < len(code) && decoded < 200 {
+		inst, err := x86asm.Decode(code[off:], 64)
+		require.NoError(t, err, "invalid x86-64 encoding at offset %d", off)
+		require.Greater(t, inst.Len, 0)
+		off += inst.Len
+		decoded++
+	}
+	require.GreaterOrEqual(t, decoded, 100)
+}

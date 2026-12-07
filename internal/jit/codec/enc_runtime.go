@@ -828,6 +828,113 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 			sz += n
 		}
 		return sz, nil
+	case mapFastI64ListPtr:
+		m := *(*map[int64][]unsafe.Pointer)(mapPtr)
+		if len(m) == 0 {
+			return 6, nil
+		}
+		kSize := 8
+		if md.kIsEnum {
+			kSize = 4
+		}
+		sz := 6 + len(m)*(kSize+5)
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return sz, err
+		}
+		for _, list := range m {
+			for _, ep := range list {
+				if ep == nil {
+					sz++
+					continue
+				}
+				n, err := runEncode(vProg, nil, nil, uintptr(ep))
+				if err != nil {
+					return sz, err
+				}
+				sz += n
+			}
+		}
+		return sz, nil
+	case mapFastStrListPtr:
+		m := *(*map[string][]unsafe.Pointer)(mapPtr)
+		if len(m) == 0 {
+			return 6, nil
+		}
+		sz := 6
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return sz, err
+		}
+		for k, list := range m {
+			sz += 4 + len(k) + 5
+			for _, ep := range list {
+				if ep == nil {
+					sz++
+					continue
+				}
+				n, err := runEncode(vProg, nil, nil, uintptr(ep))
+				if err != nil {
+					return sz, err
+				}
+				sz += n
+			}
+		}
+		return sz, nil
+	case mapFastPtrPtr:
+		m := *(*map[unsafe.Pointer]unsafe.Pointer)(mapPtr)
+		if len(m) == 0 {
+			return 6, nil
+		}
+		sz := 6
+		kProg, err := md.resolveEncProg(true)
+		if err != nil {
+			return sz, err
+		}
+		if md.v.T == defs.T_map {
+			for k, v := range m {
+				if k == nil {
+					sz++
+				} else {
+					kn, err := runEncode(kProg, nil, nil, uintptr(k))
+					if err != nil {
+						return sz, err
+					}
+					sz += kn
+				}
+				vn, err := measureMapRaw(md.vMapDesc, v)
+				if err != nil {
+					return sz, err
+				}
+				sz += vn
+			}
+			return sz, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return sz, err
+		}
+		for k, v := range m {
+			if k == nil {
+				sz++
+			} else {
+				kn, err := runEncode(kProg, nil, nil, uintptr(k))
+				if err != nil {
+					return sz, err
+				}
+				sz += kn
+			}
+			if v == nil {
+				sz++
+			} else {
+				vn, err := runEncode(vProg, nil, nil, uintptr(v))
+				if err != nil {
+					return sz, err
+				}
+				sz += vn
+			}
+		}
+		return sz, nil
 	}
 
 	// General SwissMap-safe path via standard reflect.MapIter (zero reflect.NewAt / ptrTo, zero defer).
@@ -909,6 +1016,8 @@ func (md *mapDesc) resolveEncProg(isKey bool) (*encProg, error) {
 	st := t.S
 	if t.T == defs.T_pointer {
 		st = t.V.S
+	} else if (t.T == defs.T_list || t.T == defs.T_set) && t.V != nil && t.V.T == defs.T_pointer && t.V.V != nil && t.V.V.T == defs.T_struct {
+		st = t.V.V.S
 	}
 	p, err := resolveEncoder(rtypeKey(st), st, md.opts)
 	if err != nil {
@@ -1735,6 +1844,156 @@ func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.
 				return pos + n, err
 			}
 			pos += n
+		}
+		return pos, nil
+	case mapFastI64ListPtr:
+		m := *(*map[int64][]unsafe.Pointer)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		if len(m) == 0 {
+			return 6, nil
+		}
+		pos := 6
+		kSize := 8
+		if md.kIsEnum {
+			kSize = 4
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return pos, err
+		}
+		for k, list := range m {
+			if pos+kSize+5 > len(buf) {
+				return pos, errNoMem
+			}
+			if md.kIsEnum {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(k))
+			} else {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+			}
+			pos += kSize
+			buf[pos] = byte(defs.T_struct)
+			binary.BigEndian.PutUint32(buf[pos+1:], uint32(len(list)))
+			pos += 5
+			for _, ep := range list {
+				if ep == nil {
+					if pos >= len(buf) {
+						return pos, errNoMem
+					}
+					buf[pos] = 0
+					pos++
+					continue
+				}
+				n, err := runEncode(vProg, buf[pos:], w, uintptr(ep))
+				if err != nil {
+					return pos + n, err
+				}
+				pos += n
+			}
+		}
+		return pos, nil
+	case mapFastStrListPtr:
+		m := *(*map[string][]unsafe.Pointer)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		if len(m) == 0 {
+			return 6, nil
+		}
+		pos := 6
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return pos, err
+		}
+		for k, list := range m {
+			if pos+4+len(k)+5 > len(buf) {
+				return pos, errNoMem
+			}
+			binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+			pos += 4
+			pos += copy(buf[pos:], k)
+			buf[pos] = byte(defs.T_struct)
+			binary.BigEndian.PutUint32(buf[pos+1:], uint32(len(list)))
+			pos += 5
+			for _, ep := range list {
+				if ep == nil {
+					if pos >= len(buf) {
+						return pos, errNoMem
+					}
+					buf[pos] = 0
+					pos++
+					continue
+				}
+				n, err := runEncode(vProg, buf[pos:], w, uintptr(ep))
+				if err != nil {
+					return pos + n, err
+				}
+				pos += n
+			}
+		}
+		return pos, nil
+	case mapFastPtrPtr:
+		m := *(*map[unsafe.Pointer]unsafe.Pointer)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		if len(m) == 0 {
+			return 6, nil
+		}
+		pos := 6
+		kProg, err := md.resolveEncProg(true)
+		if err != nil {
+			return pos, err
+		}
+		if md.v.T == defs.T_map {
+			for k, v := range m {
+				if k == nil {
+					if pos >= len(buf) {
+						return pos, errNoMem
+					}
+					buf[pos] = 0
+					pos++
+				} else {
+					kn, err := runEncode(kProg, buf[pos:], w, uintptr(k))
+					if err != nil {
+						return pos + kn, err
+					}
+					pos += kn
+				}
+				vn, err := encodeMapRaw(md.vMapDesc, buf[pos:], w, v)
+				if err != nil {
+					return pos + vn, err
+				}
+				pos += vn
+			}
+			return pos, nil
+		}
+		vProg, err := md.resolveEncProg(false)
+		if err != nil {
+			return pos, err
+		}
+		for k, v := range m {
+			if k == nil {
+				if pos >= len(buf) {
+					return pos, errNoMem
+				}
+				buf[pos] = 0
+				pos++
+			} else {
+				kn, err := runEncode(kProg, buf[pos:], w, uintptr(k))
+				if err != nil {
+					return pos + kn, err
+				}
+				pos += kn
+			}
+			if v == nil {
+				if pos >= len(buf) {
+					return pos, errNoMem
+				}
+				buf[pos] = 0
+				pos++
+			} else {
+				vn, err := runEncode(vProg, buf[pos:], w, uintptr(v))
+				if err != nil {
+					return pos + vn, err
+				}
+				pos += vn
+			}
 		}
 		return pos, nil
 	}

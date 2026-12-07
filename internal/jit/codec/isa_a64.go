@@ -345,6 +345,22 @@ func (a *a64Asm) ldurh(rt, rn a64Reg, off int32) {
 	a.emit(0x78400000 | ((uint32(off) & 0x1ff) << 12) | (uint32(rn) << 5) | uint32(rt))
 }
 
+// ldurw emits LDUR Wt, [Xn, #simm9] (unscaled signed 9-bit byte offset).
+func (a *a64Asm) ldurw(rt, rn a64Reg, off int32) {
+	if off < -256 || off > 255 {
+		panic("asm_arm64: ldurw offset out of range")
+	}
+	a.emit(0xb8400000 | ((uint32(off) & 0x1ff) << 12) | (uint32(rn) << 5) | uint32(rt))
+}
+
+// ldur emits LDUR Xt, [Xn, #simm9] (unscaled signed 9-bit byte offset).
+func (a *a64Asm) ldur(rt, rn a64Reg, off int32) {
+	if off < -256 || off > 255 {
+		panic("asm_arm64: ldur offset out of range")
+	}
+	a.emit(0xf8400000 | ((uint32(off) & 0x1ff) << 12) | (uint32(rn) << 5) | uint32(rt))
+}
+
 func (a *a64Asm) strw(rt, rn a64Reg, off uint32) {
 	if off&3 != 0 {
 		panic("asm_arm64: unaligned strw immediate offset")

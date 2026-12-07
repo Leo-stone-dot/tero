@@ -26,10 +26,12 @@ const (
 
 // SrcFlag values for PtrWrite.
 const (
-	SrcSlab      uint32 = 0 // unsafe.Add(slabBase, SrcOff)
-	SrcBuf       uint32 = 1 // unsafe.Add(bufBase, SrcOff) (nocopy)
-	SrcNil       uint32 = 2 // nil pointer
-	SrcZeroSlice uint32 = 3 // zerobase pointer for non-nil empty []byte{}
+	SrcSlab         uint32 = 0 // unsafe.Add(slabBase, SrcOff)
+	SrcBuf          uint32 = 1 // unsafe.Add(bufBase, SrcOff) (nocopy)
+	SrcNil          uint32 = 2 // nil pointer
+	SrcZeroSlice    uint32 = 3 // zerobase pointer for non-nil empty []byte{}
+	SrcStrSlot      uint32 = 4 // (slotIdx<<8)|SrcStrSlot: *string slot in slab.strBuf pointing to slabBase+SrcOff
+	SrcStrSlotEmpty uint32 = 5 // (slotIdx<<8)|SrcStrSlotEmpty: *string slot in slab.strBuf pointing to nil ("")
 )
 
 // EncFrame is a non-recursive state stack slot for Encoder JIT.
@@ -100,6 +102,10 @@ type DecodeCtx struct {
 	StackPtr     uintptr
 	StackCap     int64
 	LoopBudget   int64
+	StrSlabPtr   uintptr
+	StrSlabPos   int64
+	StrSlabCap   int64
+	ReqBits      [4]uint64
 	InlineStack  [DecInlineStackCap]DecFrame
 	InlineWrites [InlineWriteCap]PtrWrite
 }
@@ -157,10 +163,14 @@ const (
 	DecOffArg1       = 120
 	DecOffArg2       = 128
 	DecOffErrCode    = 136
-	DecOffStackPtr   = 144
+	DecOffStackPtr     = 144
 	DecOffStackCap     = 152
 	DecOffLoopBudget   = 160
-	DecOffInlineStack  = 168
+	DecOffStrSlabPtr   = 168
+	DecOffStrSlabPos   = 176
+	DecOffStrSlabCap   = 184
+	DecOffReqBits      = 192
+	DecOffInlineStack  = 224
 	DecOffInlineWrites = DecOffInlineStack + DecInlineStackCap*DecFrameSize
 )
 
@@ -232,6 +242,10 @@ func init() {
 	mustEq("DecodeCtx.StackPtr", unsafe.Offsetof(dc.StackPtr), DecOffStackPtr)
 	mustEq("DecodeCtx.StackCap", unsafe.Offsetof(dc.StackCap), DecOffStackCap)
 	mustEq("DecodeCtx.LoopBudget", unsafe.Offsetof(dc.LoopBudget), DecOffLoopBudget)
+	mustEq("DecodeCtx.StrSlabPtr", unsafe.Offsetof(dc.StrSlabPtr), DecOffStrSlabPtr)
+	mustEq("DecodeCtx.StrSlabPos", unsafe.Offsetof(dc.StrSlabPos), DecOffStrSlabPos)
+	mustEq("DecodeCtx.StrSlabCap", unsafe.Offsetof(dc.StrSlabCap), DecOffStrSlabCap)
+	mustEq("DecodeCtx.ReqBits", unsafe.Offsetof(dc.ReqBits), DecOffReqBits)
 	mustEq("DecodeCtx.InlineStack", unsafe.Offsetof(dc.InlineStack), DecOffInlineStack)
 	mustEq("DecodeCtx.InlineWrites", unsafe.Offsetof(dc.InlineWrites), DecOffInlineWrites)
 }
