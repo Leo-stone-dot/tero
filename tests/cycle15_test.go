@@ -199,9 +199,9 @@ func TestCycle15_EncoderFusedScalarBatch(t *testing.T) {
 			require.Equal(t, sz, dn)
 
 			appDst := tc.newV()
-			adn, err := frugal.DecodeObject(appBuf, appDst)
+			appDecN, err := frugal.DecodeObject(appBuf, appDst)
 			require.NoError(t, err)
-			require.Equal(t, sz, adn)
+			require.Equal(t, sz, appDecN)
 			require.Equal(t, dst, appDst)
 
 			refDst := tc.newV()
