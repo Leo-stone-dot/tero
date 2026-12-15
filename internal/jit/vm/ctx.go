@@ -28,6 +28,10 @@ const (
 	ObjStrSlab uint32 = 0xffffffff
 	// ObjArena is a sentinel ObjIdx indicating FieldOff/ObjOff is a byte offset within arenaBase.
 	ObjArena uint32 = 0xfffffffe
+	// ObjFreshBit is bit 31 of ObjIdx indicating a freshly-allocated or freshly-zeroed
+	// sub-object whose pointer slots are nil, allowing direct JIT pointer stores.
+	// Note: ObjStrSlab and ObjArena already have bit 31 set.
+	ObjFreshBit uint32 = 0x80000000
 )
 
 // SrcFlag values for PtrWrite.

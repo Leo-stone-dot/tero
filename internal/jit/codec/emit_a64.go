@@ -843,6 +843,27 @@ func (g *decGenA64) emitCheckWriteCap(retryLbl int) {
 	g.a.bind(lOk)
 }
 
+// emitCheckWriteCapIfNotFresh skips WriteCap check when d64OBJ has ObjFreshBit set.
+func (g *decGenA64) emitCheckWriteCapIfNotFresh(retryLbl int) {
+	lFresh := g.a.newLabel()
+	g.a.tbnz(d64OBJ, 31, lFresh)
+	g.emitCheckWriteCap(retryLbl)
+	g.a.bind(lFresh)
+}
+
+// emitStoreOrAppendPtr writes ptrReg directly to [d64WP+0] if d64OBJ has ObjFreshBit set,
+// otherwise appends PtrWrite(srcFlag, srcOffReg). Clobbers aX10..aX12.
+func (g *decGenA64) emitStoreOrAppendPtr(ptrReg a64Reg, srcFlag uint32, srcOffReg a64Reg) {
+	lSlow := g.a.newLabel()
+	lDone := g.a.newLabel()
+	g.a.tbz(d64OBJ, 31, lSlow)
+	g.a.str(ptrReg, d64WP, 0)
+	g.a.b(lDone)
+	g.a.bind(lSlow)
+	g.emitAppendPtrWrite(srcFlag, srcOffReg)
+	g.a.bind(lDone)
+}
+
 // emitAppendPtrWrite appends PtrWrite{d64OBJ(ObjIdx,ObjOff), srcFlag, srcOffReg} to ctx.InlineWrites.
 // Caller MUST have verified WriteLen < WriteCap beforehand. Clobbers aX10..aX12.
 func (g *decGenA64) emitAppendPtrWrite(srcFlag uint32, srcOffReg a64Reg) {
@@ -990,7 +1011,7 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		lHasSlab := g.a.newLabel()
 		g.a.bind(lRetry)
 		g.emitCheckAvail(in.iv)
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		// Align SlabPos up to align: aligned = (SPOS + align - 1) &^ (align - 1)
 		if align > 1 {
 			g.a.addImm(aX1, d64SPOS, align-1, aX7)
@@ -1040,7 +1061,7 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.str(aX4, aX3, 0)
 		}
 		g.a.addImm(d64IC, d64IC, in.iv, aX7)
-		g.emitAppendPtrWrite(vm.SrcSlab, aX1)
+		g.emitStoreOrAppendPtr(aX3, vm.SrcSlab, aX1)
 	case dStr:
 		// Aux: 0=str, 1=bin, 2=str_nocopy, 3=bin_nocopy
 		isBin := in.aux&1 != 0
@@ -1050,7 +1071,7 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		lDone := g.a.newLabel()
 		g.a.bind(lRetry)
 		g.emitCheckAvail(4)
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		// Peek 4B BE length into aX1 (signed int32 -> int64).
 		g.a.ldrwReg(aX1, d64BUF, d64IC)
 		g.a.rev32(aX1, aX1)
@@ -1071,6 +1092,12 @@ func (g *decGenA64) emitInstr(in decInstr) {
 				g.a.str(aX1, d64WP, 16)
 			}
 			g.a.mov(d64IC, aX3)
+			lSlowNC := g.a.newLabel()
+			g.a.tbz(d64OBJ, 31, lSlowNC)
+			g.a.addReg(aX4, d64BUF, aX2)
+			g.a.str(aX4, d64WP, 0)
+			g.a.b(lDone)
+			g.a.bind(lSlowNC)
 			g.emitAppendPtrWrite(vm.SrcBuf, aX2)
 			g.a.b(lDone)
 		} else {
@@ -1117,19 +1144,28 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.addReg(aX10, d64SLAB, aX8) // dst = SlabPtr + slabOff
 			g.a.mov(d64IC, aX3)           // advance IC past string body
 			g.emitInlineCopy(aX10, aX9, aX1)
+			lSlowStr := g.a.newLabel()
+			g.a.tbz(d64OBJ, 31, lSlowStr)
+			g.a.addReg(aX4, d64SLAB, aX8)
+			g.a.str(aX4, d64WP, 0)
+			g.a.b(lDone)
+			g.a.bind(lSlowStr)
 			g.emitAppendPtrWrite(vm.SrcSlab, aX8)
 			g.a.b(lDone)
 		}
 
 		// Zero-length string ("") or binary ([]byte{}).
 		g.a.bind(lZero)
-		g.a.addImm(d64IC, d64IC, 4, aX7)
-		g.a.str(aXZR, d64WP, 8)
 		if isBin {
+			g.emitCheckWriteCap(lRetry)
+			g.a.addImm(d64IC, d64IC, 4, aX7)
+			g.a.str(aXZR, d64WP, 8)
 			g.a.str(aXZR, d64WP, 16)
 			g.emitAppendPtrWrite(vm.SrcZeroSlice, aXZR)
 		} else {
-			g.emitAppendPtrWrite(vm.SrcNil, aXZR)
+			g.a.addImm(d64IC, d64IC, 4, aX7)
+			g.a.str(aXZR, d64WP, 8)
+			g.emitStoreOrAppendPtr(aXZR, vm.SrcNil, aXZR)
 		}
 		g.a.bind(lDone)
 	case dStrPtr:
@@ -1141,7 +1177,7 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		lDone := g.a.newLabel()
 		g.a.bind(lRetry)
 		g.emitCheckAvail(4)
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		// Ensure StrSlab has 16 bytes for the string header slot.
 		g.a.ldr(aX5, d64CTX, vm.DecOffStrSlabPos)
 		g.a.ldr(aX6, d64CTX, vm.DecOffStrSlabCap)
@@ -1199,17 +1235,26 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		// Commit StrSlabPos += 16 and store string len at [StrSlabPtr + slotOff + 8].
 		g.a.str(aX4, d64CTX, vm.DecOffStrSlabPos)
 		g.a.ldr(aX7, d64CTX, vm.DecOffStrSlabPtr)
-		g.a.addReg(aX7, aX7, aX5)
+		g.a.addReg(aX7, aX7, aX5) // slot = StrSlabPtr + slotOff
 		g.a.str(aX1, aX7, 8)
+		g.a.mov(aX8, d64SPOS) // saved slabOff
+		g.a.mov(d64SPOS, aX6) // advance SlabPos
+		lSlowSP := g.a.newLabel()
+		lCopySP := g.a.newLabel()
+		g.a.tbz(d64OBJ, 31, lSlowSP)
+		g.a.addReg(aX10, d64SLAB, aX8) // dst = SlabPtr + slabOff
+		g.a.str(aX10, aX7, 0)          // slot.data = dst
+		g.a.str(aX7, d64WP, 0)         // *WP = slot
+		g.a.b(lCopySP)
+		g.a.bind(lSlowSP)
 		// Encode SrcFlag = ((slotOff >> 4) << 8) | SrcStrSlot = (slotOff << 4) | SrcStrSlot.
 		g.a.lslImm(aX5, aX5, 4)
 		g.a.addImm(aX5, aX5, int64(vm.SrcStrSlot), aX7)
-		g.a.mov(aX8, d64SPOS) // saved slabOff
-		g.a.mov(d64SPOS, aX6) // advance SlabPos
 		g.emitAppendPtrWriteReg(aX5, aX8)
-		g.a.addReg(aX9, d64BUF, aX2)   // src = BufPtr + IC + 4
 		g.a.addReg(aX10, d64SLAB, aX8) // dst = SlabPtr + slabOff
-		g.a.mov(d64IC, aX3)            // advance IC past string body
+		g.a.bind(lCopySP)
+		g.a.addReg(aX9, d64BUF, aX2) // src = BufPtr + IC + 4
+		g.a.mov(d64IC, aX3)          // advance IC past string body
 		g.emitInlineCopy(aX10, aX9, aX1)
 		g.a.b(lDone)
 
@@ -1219,7 +1264,13 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.ldr(aX7, d64CTX, vm.DecOffStrSlabPtr)
 		g.a.addReg(aX7, aX7, aX5)
 		g.a.str(aXZR, aX7, 8)
-		g.a.addImm(d64IC, d64IC, 4, aX7)
+		g.a.addImm(d64IC, d64IC, 4, aX8)
+		lSlowSPZ := g.a.newLabel()
+		g.a.tbz(d64OBJ, 31, lSlowSPZ)
+		g.a.str(aXZR, aX7, 0)
+		g.a.str(aX7, d64WP, 0)
+		g.a.b(lDone)
+		g.a.bind(lSlowSPZ)
 		g.a.lslImm(aX5, aX5, 4)
 		g.a.addImm(aX5, aX5, int64(vm.SrcStrSlotEmpty), aX7)
 		g.emitAppendPtrWriteReg(aX5, aXZR)
@@ -1240,7 +1291,7 @@ func (g *decGenA64) emitInstr(in decInstr) {
 
 		g.a.bind(lRetry)
 		g.emitCheckAvail(5)
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		// Check element wire tag.
 		g.a.ldrbReg(aX1, d64BUF, d64IC)
 		g.a.cmpImm(aX1, uint64(in.uv)&0xff, aX7)
@@ -1329,10 +1380,17 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.subImm(aX1, aX1, 1, aX7)
 			g.a.cbnz(aX1, lLoop)
 		}
+		lSlowPL := g.a.newLabel()
+		g.a.tbz(d64OBJ, 31, lSlowPL)
+		g.a.addReg(aX4, d64SLAB, aX8)
+		g.a.str(aX4, d64WP, 0)
+		g.a.b(lDone)
+		g.a.bind(lSlowPL)
 		g.emitAppendPtrWrite(vm.SrcSlab, aX8)
 		g.a.b(lDone)
 
 		g.a.bind(lZero)
+		g.emitCheckWriteCap(lRetry)
 		g.a.addImm(d64IC, d64IC, 5, aX7)
 		g.a.str(aXZR, d64WP, 8)
 		g.a.str(aXZR, d64WP, 16)
@@ -1387,15 +1445,19 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.movImm(aX4, uint64(1)<<dd.arenaSlot)
 			g.a.andReg(aX5, aX3, aX4)
 			g.a.cbnz(aX5, lSlow)
+			lWCapOk := g.a.newLabel()
+			g.a.tbnz(d64OBJ, 31, lWCapOk)
 			g.a.ldr(aX5, d64CTX, vm.DecOffWriteLen)
 			g.a.ldr(aX6, d64CTX, vm.DecOffWriteCap)
 			g.a.cmpReg(aX5, aX6)
 			g.a.bCond(aHS, lSlow)
+			g.a.bind(lWCapOk)
 			g.a.orrReg(aX3, aX3, aX4)
 			g.a.str(aX3, d64CTX, vm.DecOffArenaUsed)
 			g.a.movImm(aX5, uint64(dd.arenaOff))
-			g.emitAppendPtrWrite(vm.SrcArena, aX5)
-			g.a.addReg(d64WP, aX2, aX5)
+			g.a.addReg(aX6, aX2, aX5)
+			g.emitStoreOrAppendPtr(aX6, vm.SrcArena, aX5)
+			g.a.mov(d64WP, aX6)
 			g.a.lslImm(aX5, aX5, 32)
 			g.a.movImm(aX6, uint64(vm.ObjArena))
 			g.a.addReg(d64OBJ, aX5, aX6)
@@ -1458,10 +1520,13 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.subReg(aX2, d64BLEN, d64IC)
 			g.a.cmpReg(aX1, aX2)
 			g.a.bCond(aHI, lSlow)
+			lWCapOk := g.a.newLabel()
+			g.a.tbnz(d64OBJ, 31, lWCapOk)
 			g.a.ldr(aX2, d64CTX, vm.DecOffWriteLen)
 			g.a.ldr(aX3, d64CTX, vm.DecOffWriteCap)
 			g.a.cmpReg(aX2, aX3)
 			g.a.bCond(aHS, lSlow)
+			g.a.bind(lWCapOk)
 			g.a.lslImm(aX2, aX1, 4) // cnt * 16
 			g.a.ldr(aX3, d64CTX, vm.DecOffStrSlabPos)
 			g.a.ldr(aX4, d64CTX, vm.DecOffStrSlabCap)
@@ -1472,8 +1537,9 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.str(aX6, d64CTX, vm.DecOffStrSlabPos)
 			g.a.str(aX1, d64WP, 8)
 			g.a.str(aX1, d64WP, 16)
-			g.emitAppendPtrWrite(vm.SrcStrSlice, aX3)
-			g.a.addReg(d64WP, aX5, aX3)
+			g.a.addReg(aX4, aX5, aX3)
+			g.emitStoreOrAppendPtr(aX4, vm.SrcStrSlice, aX3)
+			g.a.mov(d64WP, aX4)
 			g.a.lslImm(aX3, aX3, 32)
 			g.a.movImm(aX2, uint64(vm.ObjStrSlab))
 			g.a.addReg(d64OBJ, aX3, aX2)

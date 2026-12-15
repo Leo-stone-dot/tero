@@ -603,7 +603,7 @@ func resolveObjBase(objs []unsafe.Pointer, slab *noscanSlab, arenaBase unsafe.Po
 	case vm.ObjArena:
 		return arenaBase
 	default:
-		return objs[idx]
+		return objs[idx&^vm.ObjFreshBit]
 	}
 }
 
@@ -628,7 +628,7 @@ func commitPtrWrites(ctx *vm.DecodeCtx, objs []unsafe.Pointer, slab *noscanSlab,
 		case vm.ObjArena:
 			base = arenaBase
 		default:
-			base = objs[w.ObjIdx]
+			base = objs[w.ObjIdx&^vm.ObjFreshBit]
 		}
 		dst := (*unsafe.Pointer)(unsafe.Add(base, uintptr(w.FieldOff)))
 		switch w.SrcFlag & 0xff {
@@ -872,8 +872,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			dd := &prog.derefTypes[ctx.Arg0]
 			dst := (*unsafe.Pointer)(unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff)))
 			p := *dst
+			wasNil := p == nil
 			fromArena := false
-			if p == nil {
+			if wasNil {
 				switch dd.kind {
 				case derefString:
 					p = slab.allocStrSlot()
@@ -912,6 +913,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			} else {
 				idx := appendObj(p)
 				ctx.WP = uintptr(p)
+				if wasNil {
+					idx |= vm.ObjFreshBit
+				}
 				ctx.ObjIdx = idx
 				ctx.ObjOff = 0
 			}
@@ -941,6 +945,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			} else {
 				var elemBase unsafe.Pointer
 				decodedInGo := false
+				fresh := false
 				switch sd.kind {
 				case sliceAllocString:
 					var capN int
@@ -948,6 +953,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 						elemBase, capN = stash.popSlice(stringElemKey, cnt)
 					}
 					if elemBase == nil {
+						fresh = true
 						if cnt <= defaultStrSlabLen/2 {
 							if slab.strPos+cnt > len(slab.strBuf) {
 								sz := defaultStrSlabLen
@@ -983,6 +989,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 						elemBase, capN = stash.popSlice(bytesElemKey, cnt)
 					}
 					if elemBase == nil {
+						fresh = true
 						s := make([][]byte, cnt)
 						elemBase = unsafe.Pointer(unsafe.SliceData(s))
 						capN = cnt
@@ -1073,6 +1080,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 						sh.len = cnt
 						sh.cap = ptrsCap
 						elemBase = backingPtr
+						fresh = true
 					}
 				default:
 					var capN int
@@ -1080,6 +1088,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 						elemBase, capN = stash.popSlice(sd.elemKey, cnt)
 					}
 					if elemBase == nil {
+						fresh = true
 						elemBase = sd.backing.alloc(cnt)
 						capN = cnt
 					}
@@ -1091,6 +1100,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				if !decodedInGo {
 					idx := appendObj(elemBase)
 					ctx.WP = uintptr(elemBase)
+					if fresh {
+						idx |= vm.ObjFreshBit
+					}
 					ctx.ObjIdx = idx
 					ctx.ObjOff = 0
 					top.Counter = uint64(cnt)
@@ -1176,6 +1188,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 		case vm.ExitInitDefault:
 			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
 			callInitDefault(prog.initFns[ctx.Arg0], dst)
+			if ctx.ObjIdx != vm.ObjArena && ctx.ObjIdx != vm.ObjStrSlab {
+				ctx.ObjIdx &^= vm.ObjFreshBit
+			}
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
 		case vm.ExitReqBitmapInit:

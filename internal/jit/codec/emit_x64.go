@@ -1001,6 +1001,30 @@ func (g *decGenX64) emitCheckWriteCap(retryLbl *x86_64.Label) {
 	p.Link(lOk)
 }
 
+func (g *decGenX64) emitCheckWriteCapIfNotFresh(retryLbl *x86_64.Label) {
+	p := g.p
+	lFresh := g.newLabel("wcfresh")
+	p.TESTL(x86_64.R9d, x86_64.R9d)
+	p.JS(lFresh)
+	g.emitCheckWriteCap(retryLbl)
+	p.Link(lFresh)
+}
+
+// emitStoreOrAppendPtr writes ptrReg directly to [R8+0] if R9 has ObjFreshBit set,
+// otherwise appends PtrWrite(srcFlag, srcOffReg). Clobbers RAX, RDX.
+func (g *decGenX64) emitStoreOrAppendPtr(ptrReg x86_64.Register64, srcFlag uint32, srcOffReg x86_64.Register32) {
+	p := g.p
+	lSlow := g.newLabel("pwslow")
+	lDone := g.newLabel("pwdone")
+	p.TESTL(x86_64.R9d, x86_64.R9d)
+	p.JNS(lSlow)
+	p.MOVQ(ptrReg, xPtr(x86_64.R8, 0))
+	p.JMP(lDone)
+	p.Link(lSlow)
+	g.emitAppendPtrWrite(srcFlag, srcOffReg)
+	p.Link(lDone)
+}
+
 // emitAppendPtrWrite appends PtrWrite{R9(ObjIdx,ObjOff), srcFlag, srcOff32}. Clobbers RAX, RDX.
 func (g *decGenX64) emitAppendPtrWrite(srcFlag uint32, srcOffReg x86_64.Register32) {
 	p := g.p
@@ -1158,7 +1182,7 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		lRel := g.newLabel("sprel")
 		p.Link(lRetry)
 		g.emitCheckAvail(int32(in.iv))
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RCX)
 		if align > 1 {
 			p.ADDQ(align-1, x86_64.RCX)
@@ -1200,7 +1224,7 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			p.MOVQ(x86_64.RAX, xPtr(x86_64.RDI, 0))
 		}
 		p.ADDQ(in.iv, x86_64.RBX)
-		g.emitAppendPtrWrite(vm.SrcSlab, x86_64.ECX)
+		g.emitStoreOrAppendPtr(x86_64.RDI, vm.SrcSlab, x86_64.ECX)
 	case dStr:
 		isBin := in.aux&1 != 0
 		isNoCopy := in.aux&2 != 0
@@ -1209,7 +1233,7 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		lDone := g.newLabel("dsdone")
 		p.Link(lRetry)
 		g.emitCheckAvail(4)
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.ECX)
 		p.BSWAPL(x86_64.ECX)
 		p.MOVSLQ(x86_64.ECX, x86_64.RCX) // len
@@ -1228,7 +1252,8 @@ func (g *decGenX64) emitInstr(in decInstr) {
 				p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 16))
 			}
 			p.MOVQ(x86_64.RAX, x86_64.RBX)
-			g.emitAppendPtrWrite(vm.SrcBuf, x86_64.ESI)
+			p.LEAQ(xSib(x86_64.R12, x86_64.RSI, 1, 0), x86_64.RDI)
+			g.emitStoreOrAppendPtr(x86_64.RDI, vm.SrcBuf, x86_64.ESI)
 			p.JMP(lDone)
 		} else {
 			lCheckSlab := g.newLabel("dschk")
@@ -1266,10 +1291,10 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			if isBin {
 				p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 16))
 			}
-			// Append ptr write before emitInlineCopy clobbers RSI/RDI/RCX!
-			g.emitAppendPtrWrite(vm.SrcSlab, x86_64.ESI)
+			// Store/append ptr write before emitInlineCopy clobbers RSI/RDI/RCX!
 			p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
 			p.ADDQ(x86_64.RSI, x86_64.RDI) // dst = SlabPtr + slabOff
+			g.emitStoreOrAppendPtr(x86_64.RDI, vm.SrcSlab, x86_64.ESI)
 			p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 4), x86_64.RSI) // src = BufPtr + IC + 4
 			p.LEAQ(xSib(x86_64.RBX, x86_64.RCX, 1, 4), x86_64.RBX) // advance IC
 			g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
@@ -1277,14 +1302,18 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		}
 
 		p.Link(lZero)
-		p.ADDQ(int64(4), x86_64.RBX)
-		p.MOVQ(int64(0), xPtr(x86_64.R8, 8))
-		p.XORL(x86_64.ECX, x86_64.ECX)
 		if isBin {
+			g.emitCheckWriteCap(lRetry)
+			p.ADDQ(int64(4), x86_64.RBX)
+			p.MOVQ(int64(0), xPtr(x86_64.R8, 8))
+			p.XORL(x86_64.ECX, x86_64.ECX)
 			p.MOVQ(int64(0), xPtr(x86_64.R8, 16))
 			g.emitAppendPtrWrite(vm.SrcZeroSlice, x86_64.ECX)
 		} else {
-			g.emitAppendPtrWrite(vm.SrcNil, x86_64.ECX)
+			p.ADDQ(int64(4), x86_64.RBX)
+			p.MOVQ(int64(0), xPtr(x86_64.R8, 8))
+			p.XORL(x86_64.ECX, x86_64.ECX)
+			g.emitStoreOrAppendPtr(x86_64.RCX, vm.SrcNil, x86_64.ECX)
 		}
 		p.Link(lDone)
 	case dStrPtr:
@@ -1298,7 +1327,7 @@ func (g *decGenX64) emitInstr(in decInstr) {
 
 		p.Link(lRetry)
 		g.emitCheckAvail(4)
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		p.MOVQ(xPtr(x86_64.R15, vm.DecOffStrSlabPos), x86_64.R11)
 		p.LEAQ(xPtr(x86_64.R11, 16), x86_64.RDX)
 		p.CMPQ(xPtr(x86_64.R15, vm.DecOffStrSlabCap), x86_64.RDX)
@@ -1347,14 +1376,23 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.MOVQ(x86_64.RDX, xPtr(x86_64.R15, vm.DecOffSlabPos))
 		p.LEAQ(xPtr(x86_64.R11, 16), x86_64.RDX)
 		p.MOVQ(x86_64.RDX, xPtr(x86_64.R15, vm.DecOffStrSlabPos))
-		p.MOVQ(xPtr(x86_64.R15, vm.DecOffStrSlabPtr), x86_64.RDI)
-		p.ADDQ(x86_64.R11, x86_64.RDI)
-		p.MOVQ(x86_64.RCX, xPtr(x86_64.RDI, 8))
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffStrSlabPtr), x86_64.RAX)
+		p.ADDQ(x86_64.R11, x86_64.RAX) // RAX = slot
+		p.MOVQ(x86_64.RCX, xPtr(x86_64.RAX, 8))
+		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
+		p.ADDQ(x86_64.RSI, x86_64.RDI) // RDI = dst = SlabPtr + slabOff
+		lSlowSP := g.newLabel("dspslow")
+		lCopySP := g.newLabel("dspcpy")
+		p.TESTL(x86_64.R9d, x86_64.R9d)
+		p.JNS(lSlowSP)
+		p.MOVQ(x86_64.RDI, xPtr(x86_64.RAX, 0))
+		p.MOVQ(x86_64.RAX, xPtr(x86_64.R8, 0))
+		p.JMP(lCopySP)
+		p.Link(lSlowSP)
 		p.SHLQ(4, x86_64.R11)
 		p.ORQ(int64(vm.SrcStrSlot), x86_64.R11)
 		g.emitAppendPtrWriteReg(x86_64.R11d, x86_64.ESI)
-		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
-		p.ADDQ(x86_64.RSI, x86_64.RDI)
+		p.Link(lCopySP)
 		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 4), x86_64.RSI)
 		p.LEAQ(xSib(x86_64.RBX, x86_64.RCX, 1, 4), x86_64.RBX)
 		g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
@@ -1367,6 +1405,13 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.ADDQ(x86_64.R11, x86_64.RDI)
 		p.MOVQ(int64(0), xPtr(x86_64.RDI, 8))
 		p.ADDQ(int64(4), x86_64.RBX)
+		lSlowSPZ := g.newLabel("dspzslow")
+		p.TESTL(x86_64.R9d, x86_64.R9d)
+		p.JNS(lSlowSPZ)
+		p.MOVQ(int64(0), xPtr(x86_64.RDI, 0))
+		p.MOVQ(x86_64.RDI, xPtr(x86_64.R8, 0))
+		p.JMP(lDone)
+		p.Link(lSlowSPZ)
 		p.SHLQ(4, x86_64.R11)
 		p.ORQ(int64(vm.SrcStrSlotEmpty), x86_64.R11)
 		p.XORL(x86_64.ECX, x86_64.ECX)
@@ -1389,7 +1434,7 @@ func (g *decGenX64) emitInstr(in decInstr) {
 
 		p.Link(lRetry)
 		g.emitCheckAvail(5)
-		g.emitCheckWriteCap(lRetry)
+		g.emitCheckWriteCapIfNotFresh(lRetry)
 		p.MOVZBQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RAX)
 		p.CMPQ(int64(in.uv)&0xff, x86_64.RAX)
 		p.JE(lTagOk)
@@ -1448,9 +1493,9 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.MOVQ(x86_64.RDX, xPtr(x86_64.R15, vm.DecOffSlabPos))
 		p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 8))
 		p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 16))
-		g.emitAppendPtrWrite(vm.SrcSlab, x86_64.ESI)
 		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
-		p.ADDQ(x86_64.RSI, x86_64.RDI)                          // dst
+		p.ADDQ(x86_64.RSI, x86_64.RDI) // dst
+		g.emitStoreOrAppendPtr(x86_64.RDI, vm.SrcSlab, x86_64.ESI)
 		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 5), x86_64.RSI) // src
 		p.MOVQ(x86_64.RCX, x86_64.RAX)
 		switch wireSize {
@@ -1480,6 +1525,7 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.JMP(lDone)
 
 		p.Link(lZero)
+		g.emitCheckWriteCap(lRetry)
 		p.ADDQ(int64(5), x86_64.RBX)
 		p.MOVQ(int64(0), xPtr(x86_64.R8, 8))
 		p.MOVQ(int64(0), xPtr(x86_64.R8, 16))
@@ -1540,13 +1586,18 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			p.MOVQ(uint64(1)<<dd.arenaSlot, x86_64.RCX)
 			p.TESTQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArenaUsed))
 			p.JNZ(lSlow)
+			lWCapOk := g.newLabel("dawcok")
+			p.TESTL(x86_64.R9d, x86_64.R9d)
+			p.JS(lWCapOk)
 			p.MOVQ(xPtr(x86_64.R15, vm.DecOffWriteLen), x86_64.RAX)
 			p.CMPQ(xPtr(x86_64.R15, vm.DecOffWriteCap), x86_64.RAX)
 			p.JAE(lSlow)
+			p.Link(lWCapOk)
 			p.ORQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArenaUsed))
 			p.MOVL(int64(dd.arenaOff), x86_64.EDI)
-			g.emitAppendPtrWrite(vm.SrcArena, x86_64.EDI)
-			p.LEAQ(xSib(x86_64.RSI, x86_64.RDI, 1, 0), x86_64.R8)
+			p.LEAQ(xSib(x86_64.RSI, x86_64.RDI, 1, 0), x86_64.RSI)
+			g.emitStoreOrAppendPtr(x86_64.RSI, vm.SrcArena, x86_64.EDI)
+			p.MOVQ(x86_64.RSI, x86_64.R8)
 			p.MOVQ(x86_64.RDI, x86_64.R9)
 			p.SHLQ(32, x86_64.R9)
 			p.MOVL(int64(vm.ObjArena), x86_64.EAX)
@@ -1608,9 +1659,13 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			p.SUBQ(x86_64.RBX, x86_64.RAX)
 			p.CMPQ(x86_64.RAX, x86_64.RCX)
 			p.JA(lSlow)
+			lWCapOk := g.newLabel("aswcok")
+			p.TESTL(x86_64.R9d, x86_64.R9d)
+			p.JS(lWCapOk)
 			p.MOVQ(xPtr(x86_64.R15, vm.DecOffWriteLen), x86_64.RAX)
 			p.CMPQ(xPtr(x86_64.R15, vm.DecOffWriteCap), x86_64.RAX)
 			p.JAE(lSlow)
+			p.Link(lWCapOk)
 			p.MOVQ(x86_64.RCX, x86_64.RDI)
 			p.SHLQ(4, x86_64.RDI)
 			p.MOVQ(xPtr(x86_64.R15, vm.DecOffStrSlabPos), x86_64.RSI)
@@ -1621,9 +1676,10 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffStrSlabPos))
 			p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 8))
 			p.MOVQ(x86_64.RCX, xPtr(x86_64.R8, 16))
-			g.emitAppendPtrWrite(vm.SrcStrSlice, x86_64.ESI)
-			p.MOVQ(xPtr(x86_64.R15, vm.DecOffStrSlabPtr), x86_64.R8)
-			p.ADDQ(x86_64.RSI, x86_64.R8)
+			p.MOVQ(xPtr(x86_64.R15, vm.DecOffStrSlabPtr), x86_64.RDI)
+			p.ADDQ(x86_64.RSI, x86_64.RDI)
+			g.emitStoreOrAppendPtr(x86_64.RDI, vm.SrcStrSlice, x86_64.ESI)
+			p.MOVQ(x86_64.RDI, x86_64.R8)
 			p.MOVQ(x86_64.RSI, x86_64.R9)
 			p.SHLQ(32, x86_64.R9)
 			p.MOVL(int64(vm.ObjStrSlab), x86_64.EAX)

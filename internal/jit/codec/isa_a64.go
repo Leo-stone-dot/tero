@@ -84,6 +84,7 @@ const (
 	aFixBCond
 	aFixCBZ
 	aFixCBNZ
+	aFixTBZ
 	aFixADR
 	aFixOffset32 // patches MOVZ+MOVK pair with target label byte offset from code base 0
 )
@@ -450,6 +451,20 @@ func (a *a64Asm) cbnz(rt a64Reg, label int) {
 	a.emit(0xb5000000 | uint32(rt))
 }
 
+func (a *a64Asm) tbz(rt a64Reg, bit uint32, label int) {
+	b5 := (bit >> 5) & 1
+	b40 := bit & 31
+	a.fixups = append(a.fixups, a64Fixup{wordIdx: len(a.words), label: label, kind: aFixTBZ, rd: rt})
+	a.emit((b5 << 31) | 0x36000000 | (b40 << 19) | uint32(rt))
+}
+
+func (a *a64Asm) tbnz(rt a64Reg, bit uint32, label int) {
+	b5 := (bit >> 5) & 1
+	b40 := bit & 31
+	a.fixups = append(a.fixups, a64Fixup{wordIdx: len(a.words), label: label, kind: aFixTBZ, rd: rt})
+	a.emit((b5 << 31) | 0x37000000 | (b40 << 19) | uint32(rt))
+}
+
 func (a *a64Asm) adr(rd a64Reg, label int) {
 	a.fixups = append(a.fixups, a64Fixup{wordIdx: len(a.words), label: label, kind: aFixADR, rd: rd})
 	a.emit(0x10000000 | uint32(rd))
@@ -501,6 +516,11 @@ func (a *a64Asm) finalize() ([]byte, error) {
 				return nil, fmt.Errorf("asm_arm64: CBNZ offset out of range: %d", diffWords)
 			}
 			a.words[f.wordIdx] = 0xb5000000 | ((uint32(diffWords) & 0x7ffff) << 5) | uint32(f.rd)
+		case aFixTBZ:
+			if diffWords < -(1<<13) || diffWords >= (1<<13) {
+				return nil, fmt.Errorf("asm_arm64: TBZ/TBNZ offset out of range: %d", diffWords)
+			}
+			a.words[f.wordIdx] |= (uint32(diffWords) & 0x3fff) << 5
 		case aFixADR:
 			diffBytes := diffWords * 4
 			if diffBytes < -(1<<20) || diffBytes >= (1<<20) {
