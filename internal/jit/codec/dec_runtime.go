@@ -101,6 +101,16 @@ func buildDerefArena(derefs []derefDesc) reflect.Type {
 		maxArenaSlots      = 64
 		maxArenaSizeFactor = 64
 	)
+	var totalStructBytes uintptr
+	for i := range derefs {
+		dd := &derefs[i]
+		if dd.kind == derefGeneric && dd.rt.Kind() == reflect.Struct {
+			totalStructBytes += dd.rt.Size()
+			if totalStructBytes > maxArenaTotal {
+				return nil
+			}
+		}
+	}
 	var idxs []int
 	var total uintptr
 	smallest := uintptr(maxSlotSize)
@@ -503,7 +513,8 @@ func DecodeObject(buf []byte, val interface{}) (int, error) {
 	n, err := runDecode(prog, buf, data, slab, ctxBuf, 0, nil)
 	if err == nil && prog.pgoEligible {
 		if c := prog.pgoCalls.Add(1); c == 64 {
-			maybePromoteDecoderPGO(prog, ptrKey, buf[:n])
+			sample := append([]byte(nil), buf[:n]...)
+			go maybePromoteDecoderPGO(prog, ptrKey, sample)
 		}
 	}
 	putDecCtx(ctxBuf, ctxSlot)

@@ -241,7 +241,7 @@ func (c *decProgCache) getFast(k uintptr) (*decProg, bool) {
 	t := (*decCacheTable)(atomic.LoadPointer(&c.ptr))
 	e := &t.ents[uint32((k>>4)^(k>>14))&t.mask]
 	if atomic.LoadUintptr(&e.key) == k {
-		return (*decProg)(e.val), true
+		return (*decProg)(atomic.LoadPointer(&e.val)), true
 	}
 	return nil, false
 }
