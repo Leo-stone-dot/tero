@@ -19,13 +19,15 @@ package vm
 import "unsafe"
 
 const (
-	EncInlineStackCap = 8
-	DecInlineStackCap = 8
+	EncInlineStackCap = 12
+	DecInlineStackCap = 16
 	InlineWriteCap    = 64
 
 	// ObjStrSlab is a sentinel ObjIdx in PtrWrite/DecodeCtx indicating that
 	// FieldOff/ObjOff is a byte offset within slab.strBuf rather than objs[ObjIdx].
 	ObjStrSlab uint32 = 0xffffffff
+	// ObjArena is a sentinel ObjIdx indicating FieldOff/ObjOff is a byte offset within arenaBase.
+	ObjArena uint32 = 0xfffffffe
 )
 
 // SrcFlag values for PtrWrite.
@@ -37,6 +39,7 @@ const (
 	SrcStrSlot      uint32 = 4 // (slotIdx<<8)|SrcStrSlot: *string slot in slab.strBuf pointing to slabBase+SrcOff
 	SrcStrSlotEmpty uint32 = 5 // (slotIdx<<8)|SrcStrSlotEmpty: *string slot in slab.strBuf pointing to nil ("")
 	SrcStrSlice     uint32 = 6 // unsafe.Add(strBufBase, SrcOff): []string header data pointer in slab.strBuf
+	SrcArena        uint32 = 7 // unsafe.Add(arenaBase, SrcOff): *SubStruct slot in prog.arenaType
 )
 
 // EncFrame is a non-recursive state stack slot for Encoder JIT.
@@ -110,6 +113,8 @@ type DecodeCtx struct {
 	StrSlabPtr   uintptr
 	StrSlabPos   int64
 	StrSlabCap   int64
+	ArenaPtr     uintptr
+	ArenaUsed    uint64
 	ReqBits      [4]uint64
 	InlineStack  [DecInlineStackCap]DecFrame
 	InlineWrites [InlineWriteCap]PtrWrite
@@ -174,8 +179,10 @@ const (
 	DecOffStrSlabPtr   = 168
 	DecOffStrSlabPos   = 176
 	DecOffStrSlabCap   = 184
-	DecOffReqBits      = 192
-	DecOffInlineStack  = 224
+	DecOffArenaPtr     = 192
+	DecOffArenaUsed    = 200
+	DecOffReqBits      = 208
+	DecOffInlineStack  = 240
 	DecOffInlineWrites = DecOffInlineStack + DecInlineStackCap*DecFrameSize
 )
 
@@ -249,6 +256,8 @@ func init() {
 	mustEq("DecodeCtx.LoopBudget", unsafe.Offsetof(dc.LoopBudget), DecOffLoopBudget)
 	mustEq("DecodeCtx.StrSlabPtr", unsafe.Offsetof(dc.StrSlabPtr), DecOffStrSlabPtr)
 	mustEq("DecodeCtx.StrSlabPos", unsafe.Offsetof(dc.StrSlabPos), DecOffStrSlabPos)
+	mustEq("DecodeCtx.ArenaPtr", unsafe.Offsetof(dc.ArenaPtr), DecOffArenaPtr)
+	mustEq("DecodeCtx.ArenaUsed", unsafe.Offsetof(dc.ArenaUsed), DecOffArenaUsed)
 	mustEq("DecodeCtx.StrSlabCap", unsafe.Offsetof(dc.StrSlabCap), DecOffStrSlabCap)
 	mustEq("DecodeCtx.ReqBits", unsafe.Offsetof(dc.ReqBits), DecOffReqBits)
 	mustEq("DecodeCtx.InlineStack", unsafe.Offsetof(dc.InlineStack), DecOffInlineStack)

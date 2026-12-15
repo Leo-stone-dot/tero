@@ -92,18 +92,23 @@ type decProg struct {
 func buildDerefArena(derefs []derefDesc) reflect.Type {
 	const (
 		maxSlotSize        = 2048
-		maxArenaSizeFactor = 4
+		maxArenaTotal      = 4096
+		maxArenaSlots      = 64
+		maxArenaSizeFactor = 64
 	)
 	var idxs []int
 	var total uintptr
 	smallest := uintptr(maxSlotSize)
 	for i := range derefs {
+		if len(idxs) >= maxArenaSlots {
+			break
+		}
 		dd := &derefs[i]
 		if dd.kind != derefGeneric || dd.rt.Kind() != reflect.Struct {
 			continue
 		}
 		sz := dd.rt.Size()
-		if sz == 0 || sz > maxSlotSize {
+		if sz == 0 || sz > maxSlotSize || total+sz > maxArenaTotal {
 			continue
 		}
 		nextSmallest := smallest
@@ -128,7 +133,7 @@ func buildDerefArena(derefs []derefDesc) reflect.Type {
 		}
 	}
 	at := reflect.StructOf(fields)
-	if at.Size() > maxArenaSizeFactor*smallest {
+	if at.Size() > maxArenaTotal || at.Size() > maxArenaSizeFactor*smallest {
 		return nil
 	}
 	for k, idx := range idxs {
@@ -160,6 +165,7 @@ func resolveDecoder(elemKey uintptr, elemType reflect.Type, o opts.Options) (*de
 		if err != nil {
 			return nil, err
 		}
+		arenaType := buildDerefArena(ir.derefTypes)
 		code, err := emitDecoderNative(ir)
 		if err != nil {
 			return nil, err
@@ -169,7 +175,6 @@ func resolveDecoder(elemKey uintptr, elemType reflect.Type, o opts.Options) (*de
 			return nil, err
 		}
 		atomic.AddUint64(&DecTypeCount, 1)
-		arenaType := buildDerefArena(ir.derefTypes)
 		return &decProg{
 			entryPC:    pc,
 			vt:         elemType,
@@ -201,6 +206,7 @@ func PretouchDecoder(elemType reflect.Type, o opts.Options) (map[reflect.Type]st
 			return nil, err
 		}
 		defers = d
+		arenaType := buildDerefArena(ir.derefTypes)
 		code, err := emitDecoderNative(ir)
 		if err != nil {
 			return nil, err
@@ -210,7 +216,6 @@ func PretouchDecoder(elemType reflect.Type, o opts.Options) (map[reflect.Type]st
 			return nil, err
 		}
 		atomic.AddUint64(&DecTypeCount, 1)
-		arenaType := buildDerefArena(ir.derefTypes)
 		return &decProg{
 			entryPC:    pc,
 			vt:         elemType,
@@ -467,9 +472,20 @@ func DecodeObject(buf []byte, val interface{}) (int, error) {
 	return n, err
 }
 
+func resolveObjBase(objs []unsafe.Pointer, slab *noscanSlab, arenaBase unsafe.Pointer, idx uint32) unsafe.Pointer {
+	switch idx {
+	case vm.ObjStrSlab:
+		return unsafe.Pointer(unsafe.SliceData(slab.strBuf))
+	case vm.ObjArena:
+		return arenaBase
+	default:
+		return objs[idx]
+	}
+}
+
 // commitPtrWrites applies all queued integer PtrWrites using standard Go pointer
 // assignments so the Go compiler emits exact GC write barriers for every Go version.
-func commitPtrWrites(ctx *vm.DecodeCtx, objs []unsafe.Pointer, slab *noscanSlab, slabBase, bufBase unsafe.Pointer) {
+func commitPtrWrites(ctx *vm.DecodeCtx, objs []unsafe.Pointer, slab *noscanSlab, slabBase, bufBase, arenaBase unsafe.Pointer) {
 	n := int(ctx.WriteLen)
 	if n == 0 {
 		return
@@ -482,9 +498,12 @@ func commitPtrWrites(ctx *vm.DecodeCtx, objs []unsafe.Pointer, slab *noscanSlab,
 	for i := range writes {
 		w := writes[i]
 		var base unsafe.Pointer
-		if w.ObjIdx == vm.ObjStrSlab {
+		switch w.ObjIdx {
+		case vm.ObjStrSlab:
 			base = strBufBase
-		} else {
+		case vm.ObjArena:
+			base = arenaBase
+		default:
 			base = objs[w.ObjIdx]
 		}
 		dst := (*unsafe.Pointer)(unsafe.Add(base, uintptr(w.FieldOff)))
@@ -509,6 +528,8 @@ func commitPtrWrites(ctx *vm.DecodeCtx, objs []unsafe.Pointer, slab *noscanSlab,
 			*dst = unsafe.Pointer(slot)
 		case vm.SrcStrSlice:
 			*dst = unsafe.Add(strBufBase, uintptr(w.SrcOff))
+		case vm.SrcArena:
+			*dst = unsafe.Add(arenaBase, uintptr(w.SrcOff))
 		}
 	}
 	ctx.WriteLen = 0
@@ -591,12 +612,13 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 	ctx.StackPtr = 0
 	ctx.StackCap = vm.DecInlineStackCap
 	ctx.LoopBudget = vm.DefaultLoopBudget
+	ctx.ArenaPtr = 0
+	ctx.ArenaUsed = 0
 	syncStrSlabCtx(ctx, slab)
 
 	var dynStack []vm.DecFrame
 	var reqStack []multiReqState
 	var arenaBase unsafe.Pointer
-	var arenaUsed uint64
 
 	getStackSlice := func() []vm.DecFrame {
 		if dynStack != nil {
@@ -610,7 +632,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 		exit := vm.Enter(pc, unsafe.Pointer(ctx))
 		// Invariant I5: ALWAYS commit pending PtrWrites against the current slabBase/strBuf first!
 		if ctx.WriteLen != 0 {
-			commitPtrWrites(ctx, objs, slab, slabBase, bufBase)
+			commitPtrWrites(ctx, objs, slab, slabBase, bufBase, arenaBase)
 		}
 		slab.pos = int(ctx.SlabPos)
 		slab.strPos = int(ctx.StrSlabPos >> 4)
@@ -683,13 +705,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			n := int(ctx.Arg0)
 			kind := ctx.Arg1 // 0=string, 1=[]byte, 2=*string
 			src := buf[ctx.IC+4 : ctx.IC+4+int64(n)]
-			var base unsafe.Pointer
-			if ctx.ObjIdx == vm.ObjStrSlab {
-				base = unsafe.Pointer(unsafe.SliceData(slab.strBuf))
-			} else {
-				base = objs[ctx.ObjIdx]
-			}
-			dst := unsafe.Add(base, uintptr(ctx.ObjOff))
+			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
 			if slab.reusable {
 				slab.ensure(n, 1)
 				slabBase = unsafe.Pointer(unsafe.SliceData(slab.buf))
@@ -730,8 +746,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 
 		case vm.ExitDerefAlloc:
 			dd := &prog.derefTypes[ctx.Arg0]
-			dst := (*unsafe.Pointer)(unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff)))
+			dst := (*unsafe.Pointer)(unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff)))
 			p := *dst
+			fromArena := false
 			if p == nil {
 				switch dd.kind {
 				case derefString:
@@ -746,12 +763,14 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 					if p == nil {
 						if dd.inArena {
 							bit := uint64(1) << dd.arenaSlot
-							if arenaUsed&bit == 0 {
+							if ctx.ArenaUsed&bit == 0 {
 								if arenaBase == nil {
 									arenaBase = reflect.New(prog.arenaType).UnsafePointer()
+									ctx.ArenaPtr = uintptr(arenaBase)
 								}
-								arenaUsed |= bit
+								ctx.ArenaUsed |= bit
 								p = unsafe.Add(arenaBase, dd.arenaOff)
+								fromArena = true
 							} else {
 								p = reflect.New(dd.rt).UnsafePointer()
 							}
@@ -762,10 +781,16 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				}
 				*dst = p // Go compiler emits exact GC write barrier!
 			}
-			idx := appendObj(p)
-			ctx.WP = uintptr(p)
-			ctx.ObjIdx = idx
-			ctx.ObjOff = 0
+			if fromArena {
+				ctx.WP = uintptr(p)
+				ctx.ObjIdx = vm.ObjArena
+				ctx.ObjOff = uint32(dd.arenaOff)
+			} else {
+				idx := appendObj(p)
+				ctx.WP = uintptr(p)
+				ctx.ObjIdx = idx
+				ctx.ObjOff = 0
+			}
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
 		case vm.ExitAllocSlice:
@@ -779,7 +804,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				}
 				return ic, fmt.Errorf("frugal: declared list size %d exceeds remaining buffer %d", cnt, rem)
 			}
-			dst := unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff))
+			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
 			stk := getStackSlice()
 			top := &stk[ctx.ST-1]
 			if cnt == 0 {
@@ -951,7 +976,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 
 		case vm.ExitDecodeMap:
 			md := prog.maps[ctx.Arg0]
-			dst := unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff))
+			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
 			raw, newIC, err := decodeMap(md, buf, int(ctx.IC), slab, cur, depth, stash)
 			if err != nil {
 				if heapObjs != nil {
@@ -985,7 +1010,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				}
 				prog.deferProgs[idx].Store(child)
 			}
-			dst := unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff))
+			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
 			consumed, err := runDecode(child, buf[ctx.IC:], dst, slab, cur.getChild(depth), depth+1, stash)
 			if err != nil {
 				ic := int(ctx.IC)
@@ -1025,7 +1050,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
 		case vm.ExitInitDefault:
-			dst := unsafe.Add(objs[ctx.ObjIdx], uintptr(ctx.ObjOff))
+			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
 			callInitDefault(prog.initFns[ctx.Arg0], dst)
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
