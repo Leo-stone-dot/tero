@@ -482,6 +482,7 @@ type reuseMapInfo struct {
 	vListElemKey uintptr
 	kPtrPlan     *reusePlan
 	vPtrPlan     *reusePlan
+	vListPtrPlan *reusePlan
 	vMapInfo     *reuseMapInfo
 }
 
@@ -632,7 +633,7 @@ func buildReuseMapInfoLocked(ft reflect.Type) *reuseMapInfo {
 	if v.Kind() == reflect.Pointer && v.Elem().Kind() == reflect.Struct {
 		mi.vPtrPlan = buildReusePlanLocked(v.Elem())
 	} else if v.Kind() == reflect.Slice && v.Elem().Kind() == reflect.Pointer && v.Elem().Elem().Kind() == reflect.Struct {
-		mi.vPtrPlan = buildReusePlanLocked(v.Elem().Elem())
+		mi.vListPtrPlan = buildReusePlanLocked(v.Elem().Elem())
 		mi.vListElemKey = rtypeKey(v.Elem())
 	} else if v.Kind() == reflect.Map {
 		mi.vMapInfo = buildReuseMapInfoLocked(v)
@@ -997,12 +998,12 @@ func harvestMap(mi *reuseMapInfo, raw unsafe.Pointer, stash *reuseStash, depth i
 		}
 	case reuseMapI64ListPtr:
 		m := *(*map[int64][]unsafe.Pointer)(unsafe.Pointer(&raw))
-		if mi.vPtrPlan != nil {
+		if mi.vListPtrPlan != nil {
 			for _, s := range m {
 				if len(s) > 0 {
 					for _, vp := range s {
 						if vp != nil {
-							harvestPtrStruct(mi.vPtrPlan, vp, stash, depth+1)
+							harvestPtrStruct(mi.vListPtrPlan, vp, stash, depth+1)
 						}
 					}
 				}
@@ -1020,12 +1021,12 @@ func harvestMap(mi *reuseMapInfo, raw unsafe.Pointer, stash *reuseStash, depth i
 		}
 	case reuseMapStrListPtr:
 		m := *(*map[string][]unsafe.Pointer)(unsafe.Pointer(&raw))
-		if mi.vPtrPlan != nil {
+		if mi.vListPtrPlan != nil {
 			for _, s := range m {
 				if len(s) > 0 {
 					for _, vp := range s {
 						if vp != nil {
-							harvestPtrStruct(mi.vPtrPlan, vp, stash, depth+1)
+							harvestPtrStruct(mi.vListPtrPlan, vp, stash, depth+1)
 						}
 					}
 				}
@@ -1071,8 +1072,9 @@ func harvestMap(mi *reuseMapInfo, raw unsafe.Pointer, stash *reuseStash, depth i
 		mlen := mv.Len()
 		harvestK := mi.kPtrPlan != nil && (mi.kPtrPlan.hasContainers || (mlen <= 8 && stash.totalStructs < maxStashStructs))
 		harvestV := mi.vPtrPlan != nil && (mi.vPtrPlan.hasContainers || (mlen <= 8 && stash.totalStructs < maxStashStructs))
+		harvestVL := mi.vListPtrPlan != nil && depth < maxHarvestDepth
 		harvestVM := mi.vMapInfo != nil && depth < maxHarvestDepth
-		if harvestK || harvestV || harvestVM {
+		if harvestK || harvestV || harvestVL || harvestVM {
 			var iter *reflect.MapIter
 			useOwned := !stash.mapIterBusy
 			if useOwned {
@@ -1091,6 +1093,13 @@ func harvestMap(mi *reuseMapInfo, raw unsafe.Pointer, stash *reuseStash, depth i
 				if harvestV {
 					if vp := iter.Value().UnsafePointer(); vp != nil {
 						harvestPtrStruct(mi.vPtrPlan, vp, stash, depth+1)
+					}
+				} else if harvestVL {
+					sv := iter.Value()
+					for j, n := 0, sv.Len(); j < n; j++ {
+						if vp := sv.Index(j).UnsafePointer(); vp != nil {
+							harvestPtrStruct(mi.vListPtrPlan, vp, stash, depth+1)
+						}
 					}
 				} else if harvestVM {
 					if vp := iter.Value().UnsafePointer(); vp != nil {
