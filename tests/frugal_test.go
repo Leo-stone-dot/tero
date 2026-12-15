@@ -17,8 +17,10 @@
 package tests
 
 import (
+	"os"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
@@ -32,7 +34,12 @@ import (
 )
 
 func init() {
-	go func() { // it checks unsafe pointer issues
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(arg, "-test.bench") {
+			return
+		}
+	}
+	go func() { // it checks unsafe pointer issues during unit tests
 		for {
 			runtime.GC()
 		}

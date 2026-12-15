@@ -1536,7 +1536,11 @@ func (c *decCompiler) compileList(sp int, vt *defs.Type) {
 	c.ir.slices = append(c.ir.slices, desc)
 
 	c.ir.emit(decInstr{op: dPush})
-	c.ir.emit(decInstr{op: dAllocSlice, uv: int32(et.Tag()), iv: idx})
+	aux := int32(0)
+	if desc.kind == sliceAllocString {
+		aux = 1
+	}
+	c.ir.emit(decInstr{op: dAllocSlice, uv: int32(et.Tag()), iv: idx, aux: aux})
 	jZero := c.ir.emit(decInstr{op: dListIfZero})
 	loop := len(c.ir.ins)
 	c.compileOne(sp, loopElem, 0)

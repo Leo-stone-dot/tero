@@ -57,6 +57,7 @@ type encProg struct {
 	flatTerms   []flatSizeTerm
 	maps        []*mapDesc
 	defers      []reflect.Type
+	deferProgs  []atomic.Pointer[encProg]
 	strLit      [][]byte // keep pinned while entryPC is live
 	opts        opts.Options
 	encSizeHint atomic.Uint32
@@ -120,6 +121,7 @@ func resolveEncoder(key uintptr, vt reflect.Type, o opts.Options) (*encProg, err
 			flatTerms:   ir.flatTerms,
 			maps:        ir.maps,
 			defers:      ir.defers,
+			deferProgs:  make([]atomic.Pointer[encProg], len(ir.defers)),
 			strLit:      ir.strLit,
 			opts:        o,
 		}, nil
@@ -158,6 +160,7 @@ func PretouchEncoder(vt reflect.Type, o opts.Options) (map[reflect.Type]struct{}
 			flatTerms:   ir.flatTerms,
 			maps:        ir.maps,
 			defers:      ir.defers,
+			deferProgs:  make([]atomic.Pointer[encProg], len(ir.defers)),
 			strLit:      ir.strLit,
 			opts:        o,
 		}, nil
@@ -500,10 +503,16 @@ func runEncode(prog *encProg, buf []byte, w thrift.NocopyWriter, wp uintptr) (in
 			ctx.Pos += int64(written)
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 		case vm.ExitEncodeDefer:
-			dt := prog.defers[ctx.Arg0]
-			child, err := resolveEncoder(rtypeKey(dt), dt, prog.opts)
-			if err != nil {
-				return int(ctx.Pos), err
+			idx := ctx.Arg0
+			child := prog.deferProgs[idx].Load()
+			if child == nil {
+				dt := prog.defers[idx]
+				var err error
+				child, err = resolveEncoder(rtypeKey(dt), dt, prog.opts)
+				if err != nil {
+					return int(ctx.Pos), err
+				}
+				prog.deferProgs[idx].Store(child)
 			}
 			var subBuf []byte
 			if ctx.BufPtr != 0 {
@@ -527,6 +536,15 @@ var zeroByte byte
 
 func measureMap(md *mapDesc, mapPtr unsafe.Pointer) (int, error) {
 	return measureMapRaw(md, *(*unsafe.Pointer)(mapPtr))
+}
+
+func measureFlat(prog *encProg, p unsafe.Pointer) int {
+	sz := prog.flatBase
+	terms := prog.flatTerms
+	for _, t := range terms {
+		sz += int(*(*int64)(unsafe.Add(p, t.lenOff))) * t.mult
+	}
+	return sz
 }
 
 func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
@@ -751,6 +769,16 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 		if err != nil {
 			return sz, err
 		}
+		if vProg.flatMeasure {
+			for _, v := range m {
+				if v == nil {
+					sz++
+					continue
+				}
+				sz += measureFlat(vProg, v)
+			}
+			return sz, nil
+		}
 		for _, v := range m {
 			if v == nil {
 				sz++
@@ -782,6 +810,16 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 		vProg, err := md.resolveEncProg(false)
 		if err != nil {
 			return sz, err
+		}
+		if vProg.flatMeasure {
+			for _, v := range m {
+				if v == nil {
+					sz++
+					continue
+				}
+				sz += measureFlat(vProg, v)
+			}
+			return sz, nil
 		}
 		for _, v := range m {
 			if v == nil {
@@ -815,6 +853,17 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 		if err != nil {
 			return sz, err
 		}
+		if vProg.flatMeasure {
+			for k, v := range m {
+				sz += 4 + len(k)
+				if v == nil {
+					sz++
+					continue
+				}
+				sz += measureFlat(vProg, v)
+			}
+			return sz, nil
+		}
 		for k, v := range m {
 			sz += 4 + len(k)
 			if v == nil {
@@ -842,6 +891,18 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 		if err != nil {
 			return sz, err
 		}
+		if vProg.flatMeasure {
+			for _, list := range m {
+				for _, ep := range list {
+					if ep == nil {
+						sz++
+						continue
+					}
+					sz += measureFlat(vProg, ep)
+				}
+			}
+			return sz, nil
+		}
 		for _, list := range m {
 			for _, ep := range list {
 				if ep == nil {
@@ -865,6 +926,19 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 		vProg, err := md.resolveEncProg(false)
 		if err != nil {
 			return sz, err
+		}
+		if vProg.flatMeasure {
+			for k, list := range m {
+				sz += 4 + len(k) + 5
+				for _, ep := range list {
+					if ep == nil {
+						sz++
+						continue
+					}
+					sz += measureFlat(vProg, ep)
+				}
+			}
+			return sz, nil
 		}
 		for k, list := range m {
 			sz += 4 + len(k) + 5
@@ -913,6 +987,21 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 		vProg, err := md.resolveEncProg(false)
 		if err != nil {
 			return sz, err
+		}
+		if kProg.flatMeasure && vProg.flatMeasure {
+			for k, v := range m {
+				if k == nil {
+					sz++
+				} else {
+					sz += measureFlat(kProg, k)
+				}
+				if v == nil {
+					sz++
+				} else {
+					sz += measureFlat(vProg, v)
+				}
+			}
+			return sz, nil
 		}
 		for k, v := range m {
 			if k == nil {

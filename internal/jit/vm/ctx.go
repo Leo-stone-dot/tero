@@ -21,7 +21,11 @@ import "unsafe"
 const (
 	EncInlineStackCap = 8
 	DecInlineStackCap = 8
-	InlineWriteCap    = 32
+	InlineWriteCap    = 64
+
+	// ObjStrSlab is a sentinel ObjIdx in PtrWrite/DecodeCtx indicating that
+	// FieldOff/ObjOff is a byte offset within slab.strBuf rather than objs[ObjIdx].
+	ObjStrSlab uint32 = 0xffffffff
 )
 
 // SrcFlag values for PtrWrite.
@@ -32,6 +36,7 @@ const (
 	SrcZeroSlice    uint32 = 3 // zerobase pointer for non-nil empty []byte{}
 	SrcStrSlot      uint32 = 4 // (slotIdx<<8)|SrcStrSlot: *string slot in slab.strBuf pointing to slabBase+SrcOff
 	SrcStrSlotEmpty uint32 = 5 // (slotIdx<<8)|SrcStrSlotEmpty: *string slot in slab.strBuf pointing to nil ("")
+	SrcStrSlice     uint32 = 6 // unsafe.Add(strBufBase, SrcOff): []string header data pointer in slab.strBuf
 )
 
 // EncFrame is a non-recursive state stack slot for Encoder JIT.
