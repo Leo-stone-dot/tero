@@ -2099,7 +2099,7 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 	var kProg, vProg *decProg
 	var err error
 	kIsPtrStruct := md.kBacking != nil
-	vIsPtrStruct := md.vBacking != nil
+	vIsPtrStruct := md.v.T == defs.T_pointer && md.vBacking != nil
 	if kIsPtrStruct {
 		if kProg, err = md.resolveDecProg(true); err != nil {
 			return nil, pos, err
