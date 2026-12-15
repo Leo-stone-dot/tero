@@ -487,6 +487,11 @@ func runEncode(prog *encProg, buf []byte, w thrift.NocopyWriter, wp uintptr) (in
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 		case vm.ExitMeasureMap:
 			md := prog.maps[ctx.Arg0]
+			if swissMapFastReady && md.fast == mapFastStrStr {
+				ctx.Pos += int64(swissMeasureStrStr(*(*unsafe.Pointer)(jitPtr(ctx.WP))))
+				pc = prog.entryPC + uintptr(ctx.ResumeOff)
+				continue
+			}
 			sz, err := measureMap(md, jitPtr(ctx.WP))
 			if err != nil {
 				return int(ctx.Pos), err
@@ -495,6 +500,21 @@ func runEncode(prog *encProg, buf []byte, w thrift.NocopyWriter, wp uintptr) (in
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 		case vm.ExitEncodeMap:
 			md := prog.maps[ctx.Arg0]
+			if swissMapFastReady && md.fast == mapFastStrStr {
+				dst := buf[ctx.Pos:]
+				if len(dst) < 6 {
+					return int(ctx.Pos), errNoMem
+				}
+				dst[0] = byte(md.kTag)
+				dst[1] = byte(md.vTag)
+				written, err := swissEncodeStrStr(dst, *(*unsafe.Pointer)(jitPtr(ctx.WP)))
+				if err != nil {
+					return int(ctx.Pos), err
+				}
+				ctx.Pos += int64(written)
+				pc = prog.entryPC + uintptr(ctx.ResumeOff)
+				continue
+			}
 			written, err := encodeMap(md, buf[ctx.Pos:], w, jitPtr(ctx.WP))
 			if err != nil {
 				return int(ctx.Pos), err
@@ -548,6 +568,9 @@ func measureFlat(prog *encProg, p unsafe.Pointer) int {
 
 func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 	if swissMapFastReady {
+		if md.fast == mapFastStrStr {
+			return swissMeasureStrStr(rawMap), nil
+		}
 		if sz, ok, err := swissMeasureMapRaw(md, rawMap); ok {
 			return sz, err
 		}
@@ -1327,7 +1350,6 @@ func encodeMap(md *mapDesc, buf []byte, w thrift.NocopyWriter, mapPtr unsafe.Poi
 }
 
 func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.Pointer) (int, error) {
-	mapPtr := unsafe.Pointer(&rawMap)
 	if len(buf) < 6 {
 		return 0, errNoMem
 	}
@@ -1335,10 +1357,15 @@ func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.
 	buf[1] = byte(md.vTag)
 
 	if swissMapFastReady {
+		if md.fast == mapFastStrStr {
+			return swissEncodeStrStr(buf, rawMap)
+		}
 		if n, ok, err := swissEncodeMapRaw(md, buf, w, rawMap); ok {
 			return n, err
 		}
 	}
+
+	mapPtr := unsafe.Pointer(&rawMap)
 
 	switch md.fast {
 	case mapFastStrStr:

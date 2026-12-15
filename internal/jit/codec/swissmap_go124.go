@@ -259,18 +259,22 @@ func init() {
 	swissMapFastReady = true
 }
 
+func swissMeasureStrStr(rawMap unsafe.Pointer) int {
+	it, g, _ := swissStart[string, string](rawMap)
+	sz := 6
+	for ; g != nil; g = it.next() {
+		for mask := (^g.ctrls) & swissBitsetMSB; mask != 0; mask &= mask - 1 {
+			slot := &g.slots[bits.TrailingZeros64(mask)>>3]
+			sz += 8 + len(slot.key) + len(slot.elem)
+		}
+	}
+	return sz
+}
+
 func swissMeasureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, bool, error) {
 	switch md.fast {
 	case mapFastStrStr:
-		it, g, _ := swissStart[string, string](rawMap)
-		sz := 6
-		for ; g != nil; g = it.next() {
-			for mask := (^g.ctrls) & swissBitsetMSB; mask != 0; mask &= mask - 1 {
-				slot := &g.slots[bits.TrailingZeros64(mask)>>3]
-				sz += 8 + len(slot.key) + len(slot.elem)
-			}
-		}
-		return sz, true, nil
+		return swissMeasureStrStr(rawMap), true, nil
 
 	case mapFastStrI64:
 		it, g, cnt := swissStart[string, int64](rawMap)
@@ -638,28 +642,33 @@ func swissMeasureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, bool, error) {
 	return 0, false, nil
 }
 
+func swissEncodeStrStr(buf []byte, rawMap unsafe.Pointer) (int, error) {
+	it, g, cnt := swissStart[string, string](rawMap)
+	binary.BigEndian.PutUint32(buf[2:], uint32(cnt))
+	pos := 6
+	for ; g != nil; g = it.next() {
+		for mask := (^g.ctrls) & swissBitsetMSB; mask != 0; mask &= mask - 1 {
+			slot := &g.slots[bits.TrailingZeros64(mask)>>3]
+			k, v := slot.key, slot.elem
+			if pos+8+len(k)+len(v) > len(buf) {
+				return pos, errNoMem
+			}
+			binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+			pos += 4
+			pos += copy(buf[pos:], k)
+			binary.BigEndian.PutUint32(buf[pos:], uint32(len(v)))
+			pos += 4
+			pos += copy(buf[pos:], v)
+		}
+	}
+	return pos, nil
+}
+
 func swissEncodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.Pointer) (int, bool, error) {
 	switch md.fast {
 	case mapFastStrStr:
-		it, g, cnt := swissStart[string, string](rawMap)
-		binary.BigEndian.PutUint32(buf[2:], uint32(cnt))
-		pos := 6
-		for ; g != nil; g = it.next() {
-			for mask := (^g.ctrls) & swissBitsetMSB; mask != 0; mask &= mask - 1 {
-				slot := &g.slots[bits.TrailingZeros64(mask)>>3]
-				k, v := slot.key, slot.elem
-				if pos+8+len(k)+len(v) > len(buf) {
-					return pos, true, errNoMem
-				}
-				binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
-				pos += 4
-				pos += copy(buf[pos:], k)
-				binary.BigEndian.PutUint32(buf[pos:], uint32(len(v)))
-				pos += 4
-				pos += copy(buf[pos:], v)
-			}
-		}
-		return pos, true, nil
+		n, err := swissEncodeStrStr(buf, rawMap)
+		return n, true, err
 
 	case mapFastStrI64:
 		it, g, cnt := swissStart[string, int64](rawMap)

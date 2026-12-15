@@ -26,6 +26,14 @@ import (
 
 const swissMapFastReady = false
 
+func swissMeasureStrStr(_ unsafe.Pointer) int {
+	return 0
+}
+
+func swissEncodeStrStr(_ []byte, _ unsafe.Pointer) (int, error) {
+	return 0, nil
+}
+
 func swissMeasureMapRaw(_ *mapDesc, _ unsafe.Pointer) (int, bool, error) {
 	return 0, false, nil
 }

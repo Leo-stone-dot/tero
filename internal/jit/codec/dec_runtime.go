@@ -1123,11 +1123,15 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			*(*unsafe.Pointer)(dst) = raw
 			ctx.IC = int64(newIC)
 			// Sync slab in case decodeMap advanced/refilled it.
-			slabBase = unsafe.Pointer(unsafe.SliceData(slab.buf))
-			ctx.SlabPtr = uintptr(slabBase)
+			if newBase := unsafe.Pointer(unsafe.SliceData(slab.buf)); newBase != slabBase {
+				slabBase = newBase
+				ctx.SlabPtr = uintptr(slabBase)
+				ctx.SlabCap = int64(len(slab.buf))
+			}
 			ctx.SlabPos = int64(slab.pos)
-			ctx.SlabCap = int64(len(slab.buf))
-			syncStrSlabCtx(ctx, slab)
+			if len(slab.strBuf) > 0 && (uintptr(unsafe.Pointer(unsafe.SliceData(slab.strBuf))) != ctx.StrSlabPtr || int64(slab.strPos)*16 != ctx.StrSlabPos) {
+				syncStrSlabCtx(ctx, slab)
+			}
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
 		case vm.ExitDecodeDefer:
@@ -1593,17 +1597,10 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 	if cnt < 0 {
 		return nil, pos, fmt.Errorf("frugal: negative map length %d", cnt)
 	}
-	minPair := 2
-	if md.kFixed > 0 && md.vFixed > 0 {
-		minPair = md.kFixed + md.vFixed
-	}
-	if cnt > (len(buf)-pos)/minPair {
-		return nil, pos, fmt.Errorf("frugal: declared map size %d exceeds remaining buffer %d", cnt, len(buf)-pos)
-	}
-
-	// Fast monomorphic SwissMap-native paths!
-	switch md.fast {
-	case mapFastStrStr:
+	if md.fast == mapFastStrStr {
+		if cnt > (len(buf)-pos)>>3 {
+			return nil, pos, fmt.Errorf("frugal: declared map size %d exceeds remaining buffer %d", cnt, len(buf)-pos)
+		}
 		m := reuseOrMakeMap[string, string](stash, md.rtKey, cnt)
 		if cnt > 0 {
 			bufLen := len(buf)
@@ -1666,6 +1663,17 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 			slab.pos = slabPos
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
+	}
+	minPair := 2
+	if md.kFixed > 0 && md.vFixed > 0 {
+		minPair = md.kFixed + md.vFixed
+	}
+	if cnt > (len(buf)-pos)/minPair {
+		return nil, pos, fmt.Errorf("frugal: declared map size %d exceeds remaining buffer %d", cnt, len(buf)-pos)
+	}
+
+	// Fast monomorphic SwissMap-native paths!
+	switch md.fast {
 	case mapFastStrI64:
 		m := reuseOrMakeMap[string, int64](stash, md.rtKey, cnt)
 		if md.vIsEnum {
