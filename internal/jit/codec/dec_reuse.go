@@ -450,8 +450,12 @@ const (
 	reuseMapI32ListStr
 	reuseMapStrListI64
 	reuseMapStrListI32
+	reuseMapStrListF64
+	reuseMapStrListBool
 	reuseMapI64ListI64
 	reuseMapI64ListI32
+	reuseMapI64ListF64
+	reuseMapI64ListBool
 	reuseMapI64Ptr
 	reuseMapI32Ptr
 	reuseMapStrPtr
@@ -676,6 +680,12 @@ func classifyReuseMap(ft reflect.Type) reuseMapKind {
 		return reuseMapStrListI64
 	case kIsStr && vIsSlice && v.Elem().Kind() == reflect.Int32:
 		return reuseMapStrListI32
+	case kIsStr && vIsSlice && v.Elem().Kind() == reflect.Float64:
+		return reuseMapStrListF64
+	case kIsStr && vIsSlice && v.Elem().Kind() == reflect.Bool:
+		return reuseMapStrListBool
+	case kIsStr && !vNamed && v.Kind() == reflect.Slice && v.Elem().Kind() == reflect.Int64 && v.Elem().Size() == 8:
+		return reuseMapStrListI64
 	case kIsStr && vIsListPtrStruct:
 		return reuseMapStrListPtr
 	case kIsStr && vIsPtrOrMap:
@@ -692,18 +702,22 @@ func classifyReuseMap(ft reflect.Type) reuseMapKind {
 		return reuseMapI64ListPtr
 	case kIsI64 && vIsPtrOrMap:
 		return reuseMapI64Ptr
-	case kIsI64Pure && !vNamed && v.Kind() == reflect.Bool:
+	case kIsI64 && !vNamed && v.Kind() == reflect.Bool:
 		return reuseMapI64Bool
-	case kIsI64Pure && !vNamed && v.Kind() == reflect.Float64:
+	case kIsI64 && !vNamed && v.Kind() == reflect.Float64:
 		return reuseMapI64F64
 	case kIsI64Pure && vIsBin:
 		return reuseMapI64Bin
 	case kIsI64Pure && vIsSlice && v.Elem().Kind() == reflect.String:
 		return reuseMapI64ListStr
-	case kIsI64Pure && vIsSlice && v.Elem().Kind() == reflect.Int64:
+	case kIsI64 && !vNamed && v.Kind() == reflect.Slice && v.Elem().Kind() == reflect.Int64 && v.Elem().Size() == 8:
 		return reuseMapI64ListI64
 	case kIsI64Pure && vIsSlice && v.Elem().Kind() == reflect.Int32:
 		return reuseMapI64ListI32
+	case kIsI64 && vIsSlice && v.Elem().Kind() == reflect.Float64:
+		return reuseMapI64ListF64
+	case kIsI64 && vIsSlice && v.Elem().Kind() == reflect.Bool:
+		return reuseMapI64ListBool
 	case kIsI32 && vIsStr:
 		return reuseMapI32Str
 	case kIsI32 && vIsI32:
@@ -894,10 +908,18 @@ func clearSimpleMap(kind reuseMapKind, raw unsafe.Pointer) {
 		clearMap(*(*map[string][]int64)(unsafe.Pointer(&raw)))
 	case reuseMapStrListI32:
 		clearMap(*(*map[string][]int32)(unsafe.Pointer(&raw)))
+	case reuseMapStrListF64:
+		clearMap(*(*map[string][]float64)(unsafe.Pointer(&raw)))
+	case reuseMapStrListBool:
+		clearMap(*(*map[string][]bool)(unsafe.Pointer(&raw)))
 	case reuseMapI64ListI64:
 		clearMap(*(*map[int64][]int64)(unsafe.Pointer(&raw)))
 	case reuseMapI64ListI32:
 		clearMap(*(*map[int64][]int32)(unsafe.Pointer(&raw)))
+	case reuseMapI64ListF64:
+		clearMap(*(*map[int64][]float64)(unsafe.Pointer(&raw)))
+	case reuseMapI64ListBool:
+		clearMap(*(*map[int64][]bool)(unsafe.Pointer(&raw)))
 	}
 }
 

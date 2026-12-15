@@ -250,7 +250,7 @@ func (c *decProgCache) get(k uintptr) (*decProg, bool) {
 	t := (*decCacheTable)(atomic.LoadPointer(&c.ptr))
 	idx := uint32((k>>4)^(k>>14)) & t.mask
 	if e := &t.ents[idx]; atomic.LoadUintptr(&e.key) == k {
-		return (*decProg)(e.val), true
+		return (*decProg)(atomic.LoadPointer(&e.val)), true
 	}
 	return t.getSlow(k, idx)
 }
@@ -275,4 +275,23 @@ func (c *decProgCache) getOrCompute(k uintptr, fn func() (*decProg, error)) (*de
 		t.insert(k, v)
 	}
 	return v, nil
+}
+
+// replace atomically updates an existing cache entry (used for Tier-1 PGO promotion).
+func (c *decProgCache) replace(k uintptr, v *decProg) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := (*decCacheTable)(atomic.LoadPointer(&c.ptr))
+	idx := uint32((k>>4)^(k>>14)) & t.mask
+	for i := uint32(0); i <= t.mask; i++ {
+		ek := atomic.LoadUintptr(&t.ents[idx].key)
+		if ek == k {
+			atomic.StorePointer(&t.ents[idx].val, unsafe.Pointer(v))
+			return
+		}
+		if ek == 0 {
+			return
+		}
+		idx = (idx + 1) & t.mask
+	}
 }

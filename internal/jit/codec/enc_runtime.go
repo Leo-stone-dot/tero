@@ -274,11 +274,10 @@ func roundEncHint(n int) uint32 {
 	if n <= 0 {
 		return 64
 	}
-	if n <= 2048 {
-		return uint32(n)
-	}
-	pad := n >> 5
-	if pad > 4096 {
+	pad := n >> 3 // +12.5% predictive headroom for variable-size nested containers
+	if pad < 32 {
+		pad = 32
+	} else if pad > 4096 {
 		pad = 4096
 	}
 	h := (n + pad + 63) &^ 63
@@ -693,9 +692,13 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 		return sz, nil
 	case mapFastStrListI64:
 		m := *(*map[string][]int64)(mapPtr)
+		elemSz := 8
+		if md.vElemIsEnum {
+			elemSz = 4
+		}
 		sz := 6 + len(m)*9
 		for k, v := range m {
-			sz += len(k) + len(v)*8
+			sz += len(k) + len(v)*elemSz
 		}
 		return sz, nil
 	case mapFastStrListI32:
@@ -705,11 +708,33 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 			sz += len(k) + len(v)*4
 		}
 		return sz, nil
+	case mapFastStrListF64:
+		m := *(*map[string][]float64)(mapPtr)
+		sz := 6 + len(m)*9
+		for k, v := range m {
+			sz += len(k) + len(v)*8
+		}
+		return sz, nil
+	case mapFastStrListBool:
+		m := *(*map[string][]bool)(mapPtr)
+		sz := 6 + len(m)*9
+		for k, v := range m {
+			sz += len(k) + len(v)
+		}
+		return sz, nil
 	case mapFastI64ListI64:
 		m := *(*map[int64][]int64)(mapPtr)
-		sz := 6 + len(m)*13
+		kSz := 8
+		if md.kIsEnum {
+			kSz = 4
+		}
+		elemSz := 8
+		if md.vElemIsEnum {
+			elemSz = 4
+		}
+		sz := 6 + len(m)*(kSz+5)
 		for _, v := range m {
-			sz += len(v) * 8
+			sz += len(v) * elemSz
 		}
 		return sz, nil
 	case mapFastI64ListI32:
@@ -719,12 +744,42 @@ func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
 			sz += len(v) * 4
 		}
 		return sz, nil
+	case mapFastI64ListF64:
+		m := *(*map[int64][]float64)(mapPtr)
+		kSz := 8
+		if md.kIsEnum {
+			kSz = 4
+		}
+		sz := 6 + len(m)*(kSz+5)
+		for _, v := range m {
+			sz += len(v) * 8
+		}
+		return sz, nil
+	case mapFastI64ListBool:
+		m := *(*map[int64][]bool)(mapPtr)
+		kSz := 8
+		if md.kIsEnum {
+			kSz = 4
+		}
+		sz := 6 + len(m)*(kSz+5)
+		for _, v := range m {
+			sz += len(v)
+		}
+		return sz, nil
 	case mapFastI64Bool:
 		m := *(*map[int64]bool)(mapPtr)
-		return 6 + len(m)*9, nil
+		pairSz := 9
+		if md.kIsEnum {
+			pairSz = 5
+		}
+		return 6 + len(m)*pairSz, nil
 	case mapFastI64F64:
 		m := *(*map[int64]float64)(mapPtr)
-		return 6 + len(m)*16, nil
+		pairSz := 16
+		if md.kIsEnum {
+			pairSz = 12
+		}
+		return 6 + len(m)*pairSz, nil
 	case mapFastI32Bool:
 		m := *(*map[int32]bool)(mapPtr)
 		return 6 + len(m)*5, nil
@@ -1202,6 +1257,24 @@ func encodeStrSlice(buf []byte, s []string, isSet bool) (int, error) {
 	return pos, nil
 }
 
+func encodeEnumSlice(buf []byte, s []int64, isSet bool) (int, error) {
+	if isSet && len(s) > 1 && checkUnique(int64(defs.T_enum), uintptr(unsafe.Pointer(unsafe.SliceData(s))), int64(len(s))) {
+		return 0, errDuplicated
+	}
+	need := 5 + len(s)*4
+	if need > len(buf) {
+		return 0, errNoMem
+	}
+	buf[0] = byte(defs.T_i32)
+	binary.BigEndian.PutUint32(buf[1:], uint32(len(s)))
+	pos := 5
+	for _, x := range s {
+		binary.BigEndian.PutUint32(buf[pos:], uint32(int32(x)))
+		pos += 4
+	}
+	return pos, nil
+}
+
 func encodeI64Slice(buf []byte, s []int64, isSet bool) (int, error) {
 	if len(buf) < 5 {
 		return 0, errNoMem
@@ -1631,7 +1704,13 @@ func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.
 			binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
 			pos += 4
 			pos += copy(buf[pos:], k)
-			n, err := encodeI64Slice(buf[pos:], v, md.vIsSet)
+			var n int
+			var err error
+			if md.vElemIsEnum {
+				n, err = encodeEnumSlice(buf[pos:], v, md.vIsSet)
+			} else {
+				n, err = encodeI64Slice(buf[pos:], v, md.vIsSet)
+			}
 			if err != nil {
 				return pos + n, err
 			}
@@ -1656,17 +1735,81 @@ func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.
 			pos += n
 		}
 		return pos, nil
+	case mapFastStrListF64:
+		m := *(*map[string][]float64)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		pos := 6
+		for k, v := range m {
+			if pos+4+len(k)+5+len(v)*8 > len(buf) {
+				return pos, errNoMem
+			}
+			if md.vIsSet && len(v) > 1 && checkUnique(int64(defs.T_double), uintptr(unsafe.Pointer(unsafe.SliceData(v))), int64(len(v))) {
+				return pos, errDuplicated
+			}
+			binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+			pos += 4
+			pos += copy(buf[pos:], k)
+			buf[pos] = byte(defs.T_double)
+			binary.BigEndian.PutUint32(buf[pos+1:], uint32(len(v)))
+			pos += 5
+			for _, x := range v {
+				binary.BigEndian.PutUint64(buf[pos:], math.Float64bits(x))
+				pos += 8
+			}
+		}
+		return pos, nil
+	case mapFastStrListBool:
+		m := *(*map[string][]bool)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		pos := 6
+		for k, v := range m {
+			if pos+4+len(k)+5+len(v) > len(buf) {
+				return pos, errNoMem
+			}
+			if md.vIsSet && len(v) > 1 && checkUnique(int64(defs.T_bool), uintptr(unsafe.Pointer(unsafe.SliceData(v))), int64(len(v))) {
+				return pos, errDuplicated
+			}
+			binary.BigEndian.PutUint32(buf[pos:], uint32(len(k)))
+			pos += 4
+			pos += copy(buf[pos:], k)
+			buf[pos] = byte(defs.T_bool)
+			binary.BigEndian.PutUint32(buf[pos+1:], uint32(len(v)))
+			pos += 5
+			for _, x := range v {
+				if x {
+					buf[pos] = 1
+				} else {
+					buf[pos] = 0
+				}
+				pos++
+			}
+		}
+		return pos, nil
 	case mapFastI64ListI64:
 		m := *(*map[int64][]int64)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
 		for k, v := range m {
-			if pos+8 > len(buf) {
-				return pos, errNoMem
+			if md.kIsEnum {
+				if pos+4 > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint32(buf[pos:], uint32(int32(k)))
+				pos += 4
+			} else {
+				if pos+8 > len(buf) {
+					return pos, errNoMem
+				}
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				pos += 8
 			}
-			binary.BigEndian.PutUint64(buf[pos:], uint64(k))
-			pos += 8
-			n, err := encodeI64Slice(buf[pos:], v, md.vIsSet)
+			var n int
+			var err error
+			if md.vElemIsEnum {
+				n, err = encodeEnumSlice(buf[pos:], v, md.vIsSet)
+			} else {
+				n, err = encodeI64Slice(buf[pos:], v, md.vIsSet)
+			}
 			if err != nil {
 				return pos + n, err
 			}
@@ -1690,10 +1833,91 @@ func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.
 			pos += n
 		}
 		return pos, nil
+	case mapFastI64ListF64:
+		m := *(*map[int64][]float64)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		pos := 6
+		kSz := 8
+		if md.kIsEnum {
+			kSz = 4
+		}
+		for k, v := range m {
+			if pos+kSz+5+len(v)*8 > len(buf) {
+				return pos, errNoMem
+			}
+			if md.vIsSet && len(v) > 1 && checkUnique(int64(defs.T_double), uintptr(unsafe.Pointer(unsafe.SliceData(v))), int64(len(v))) {
+				return pos, errDuplicated
+			}
+			if md.kIsEnum {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(int32(k)))
+				pos += 4
+			} else {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				pos += 8
+			}
+			buf[pos] = byte(defs.T_double)
+			binary.BigEndian.PutUint32(buf[pos+1:], uint32(len(v)))
+			pos += 5
+			for _, x := range v {
+				binary.BigEndian.PutUint64(buf[pos:], math.Float64bits(x))
+				pos += 8
+			}
+		}
+		return pos, nil
+	case mapFastI64ListBool:
+		m := *(*map[int64][]bool)(mapPtr)
+		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
+		pos := 6
+		kSz := 8
+		if md.kIsEnum {
+			kSz = 4
+		}
+		for k, v := range m {
+			if pos+kSz+5+len(v) > len(buf) {
+				return pos, errNoMem
+			}
+			if md.vIsSet && len(v) > 1 && checkUnique(int64(defs.T_bool), uintptr(unsafe.Pointer(unsafe.SliceData(v))), int64(len(v))) {
+				return pos, errDuplicated
+			}
+			if md.kIsEnum {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(int32(k)))
+				pos += 4
+			} else {
+				binary.BigEndian.PutUint64(buf[pos:], uint64(k))
+				pos += 8
+			}
+			buf[pos] = byte(defs.T_bool)
+			binary.BigEndian.PutUint32(buf[pos+1:], uint32(len(v)))
+			pos += 5
+			for _, x := range v {
+				if x {
+					buf[pos] = 1
+				} else {
+					buf[pos] = 0
+				}
+				pos++
+			}
+		}
+		return pos, nil
 	case mapFastI64Bool:
 		m := *(*map[int64]bool)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
+		if md.kIsEnum {
+			if pos+len(m)*5 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(int32(k)))
+				if v {
+					buf[pos+4] = 1
+				} else {
+					buf[pos+4] = 0
+				}
+				pos += 5
+			}
+			return pos, nil
+		}
 		if pos+len(m)*9 > len(buf) {
 			return pos, errNoMem
 		}
@@ -1711,6 +1935,17 @@ func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.
 		m := *(*map[int64]float64)(mapPtr)
 		binary.BigEndian.PutUint32(buf[2:], uint32(len(m)))
 		pos := 6
+		if md.kIsEnum {
+			if pos+len(m)*12 > len(buf) {
+				return pos, errNoMem
+			}
+			for k, v := range m {
+				binary.BigEndian.PutUint32(buf[pos:], uint32(int32(k)))
+				binary.BigEndian.PutUint64(buf[pos+4:], math.Float64bits(v))
+				pos += 12
+			}
+			return pos, nil
+		}
 		if pos+len(m)*16 > len(buf) {
 			return pos, errNoMem
 		}

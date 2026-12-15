@@ -55,8 +55,12 @@ const (
 	mapFastI32ListStr
 	mapFastStrListI64
 	mapFastStrListI32
+	mapFastStrListF64
+	mapFastStrListBool
 	mapFastI64ListI64
 	mapFastI64ListI32
+	mapFastI64ListF64
+	mapFastI64ListBool
 	mapFastI64Bool
 	mapFastI64F64
 	mapFastI32Bool
@@ -111,6 +115,7 @@ type mapDesc struct {
 	fast        mapFastKind
 	kIsEnum     bool
 	vIsEnum     bool
+	vElemIsEnum bool
 	vIsSet      bool
 	kFixed      int // wire bytes if fixed, else 0
 	vFixed      int // wire bytes if fixed, else 0
@@ -235,6 +240,8 @@ func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 		vIsI16 := v.T == defs.T_i16 && !vNamed && v.S.Kind() == reflect.Int16
 		vIsSeq := !vNamed && (v.T == defs.T_list || v.T == defs.T_set)
 		vElemUnnamed := vIsSeq && v.V != nil && v.V.S.PkgPath() == ""
+		vElemIsEnum := vIsSeq && v.V != nil && v.V.T == defs.T_enum && v.V.S.Kind() == reflect.Int64
+		md.vElemIsEnum = vElemIsEnum
 		vIsBin := !vNamed && v.T == defs.T_binary && v.S.Elem().PkgPath() == ""
 		vIsPtrOrMap := (v.T == defs.T_pointer || v.T == defs.T_map) &&
 			(v.S.Kind() == reflect.Pointer || v.S.Kind() == reflect.Map) &&
@@ -259,10 +266,14 @@ func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 			md.fast = mapFastStrBin
 		case kIsStr && vElemUnnamed && v.V.T == defs.T_string:
 			md.fast = mapFastStrListStr
-		case kIsStr && vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64:
+		case kIsStr && ((vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64) || vElemIsEnum):
 			md.fast = mapFastStrListI64
 		case kIsStr && vElemUnnamed && v.V.T == defs.T_i32 && v.V.S.Kind() == reflect.Int32:
 			md.fast = mapFastStrListI32
+		case kIsStr && vElemUnnamed && v.V.T == defs.T_double && v.V.S.Kind() == reflect.Float64:
+			md.fast = mapFastStrListF64
+		case kIsStr && vElemUnnamed && v.V.T == defs.T_bool && v.V.S.Kind() == reflect.Bool:
+			md.fast = mapFastStrListBool
 		case kIsStr && vIsListPtrStruct:
 			md.fast = mapFastStrListPtr
 		case kIsStr && vIsPtrOrMap:
@@ -279,18 +290,22 @@ func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 			md.fast = mapFastI64ListPtr
 		case kIsI64 && vIsPtrOrMap:
 			md.fast = mapFastI64Ptr
-		case kIsI64Pure && !vNamed && v.T == defs.T_bool:
+		case kIsI64 && !vNamed && v.T == defs.T_bool:
 			md.fast = mapFastI64Bool
-		case kIsI64Pure && !vNamed && v.T == defs.T_double:
+		case kIsI64 && !vNamed && v.T == defs.T_double:
 			md.fast = mapFastI64F64
 		case kIsI64Pure && vIsBin:
 			md.fast = mapFastI64Bin
 		case kIsI64Pure && vElemUnnamed && v.V.T == defs.T_string:
 			md.fast = mapFastI64ListStr
-		case kIsI64Pure && vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64:
+		case kIsI64 && ((vElemUnnamed && v.V.T == defs.T_i64 && v.V.S.Kind() == reflect.Int64) || vElemIsEnum):
 			md.fast = mapFastI64ListI64
 		case kIsI64Pure && vElemUnnamed && v.V.T == defs.T_i32 && v.V.S.Kind() == reflect.Int32:
 			md.fast = mapFastI64ListI32
+		case kIsI64 && vElemUnnamed && v.V.T == defs.T_double && v.V.S.Kind() == reflect.Float64:
+			md.fast = mapFastI64ListF64
+		case kIsI64 && vElemUnnamed && v.V.T == defs.T_bool && v.V.S.Kind() == reflect.Bool:
+			md.fast = mapFastI64ListBool
 		case kIsI32 && vIsStr:
 			md.fast = mapFastI32Str
 		case kIsI32 && vIsI32:
@@ -1342,6 +1357,10 @@ func (ir *decIR) addMap(vt *defs.Type, o opts.Options) int64 {
 }
 
 func compileDecoderIR(vt reflect.Type, o opts.Options) (*decIR, map[reflect.Type]struct{}, error) {
+	return compileDecoderIRWithPGO(vt, o, nil)
+}
+
+func compileDecoderIRWithPGO(vt reflect.Type, o opts.Options, hotOrder []uint16) (*decIR, map[reflect.Type]struct{}, error) {
 	vtp, err := defs.ParseType(vt, "")
 	if err != nil {
 		return nil, nil, err
@@ -1349,8 +1368,9 @@ func compileDecoderIR(vt reflect.Type, o opts.Options) (*decIR, map[reflect.Type
 	defer vtp.Free()
 
 	c := &decCompiler{
-		o:  o,
-		ir: &decIR{ins: make([]decInstr, 0, 64)},
+		o:        o,
+		ir:       &decIR{ins: make([]decInstr, 0, 64)},
+		hotOrder: hotOrder,
 	}
 	c.active = c.activeBuf[:0]
 	if err := c.build(vtp); err != nil {
@@ -1366,6 +1386,7 @@ type decCompiler struct {
 	active    []reflect.Type
 	defers    map[reflect.Type]struct{}
 	ir        *decIR
+	hotOrder  []uint16
 }
 
 func (c *decCompiler) isActive(t reflect.Type) bool {
@@ -1682,32 +1703,59 @@ func (c *decCompiler) compileStruct(sp int, vt *defs.Type) {
 		}
 	}
 
-	// Speculative zero-code-duplication in-order fallthrough for structs with <= 128 fields:
-	// Hot path executes straight-line with 0 taken branches when fields arrive in ascending ID order.
-	// Consecutive scalar runs (>=2 fields) are fused with a single dBatchCheck + dExpectScalarAt!
-	if len(fvs) <= 128 {
+	// Speculative zero-code-duplication in-order fallthrough:
+	// - Tier-0: structs with <= 128 fields speculate ascending static ID order.
+	// - Tier-1 (PGO): top-level structs with observed hotOrder speculate ONLY hot fields in wire order!
+	var specIdxs []int
+	if sp == 0 && len(c.hotOrder) > 0 {
+		idToIdx := make(map[uint16]int, len(fvs))
+		for i, fv := range fvs {
+			idToIdx[fv.ID] = i
+		}
+		seen := make(map[uint16]bool, len(c.hotOrder))
+		for _, id := range c.hotOrder {
+			if seen[id] {
+				continue
+			}
+			if idx, ok := idToIdx[id]; ok {
+				seen[id] = true
+				specIdxs = append(specIdxs, idx)
+			}
+		}
+	} else if len(fvs) <= 128 {
+		specIdxs = make([]int, len(fvs))
+		for i := range fvs {
+			specIdxs[i] = i
+		}
+	}
+
+	if len(specIdxs) > 0 {
 		var slowBranches []int
 		bodyPCs := make([]int, len(fvs))
+		for i := range bodyPCs {
+			bodyPCs[i] = -1
+		}
 		inBatch := make([]bool, len(fvs))
 		canBatchReq := inlineReq || wideReq || len(reqIDs) == 0
 
-		for idx := 0; idx < len(fvs); {
+		for pos := 0; pos < len(specIdxs); {
 			// Check for a consecutive run of >= 2 direct scalar/enum fields.
 			if canBatchReq {
-				runEnd := idx
+				runEnd := pos
 				totalBytes := int64(0)
-				for runEnd < len(fvs) {
-					ws, _, ok := scalarInfo(fvs[runEnd].Type.T)
+				for runEnd < len(specIdxs) {
+					ws, _, ok := scalarInfo(fvs[specIdxs[runEnd]].Type.T)
 					if !ok {
 						break
 					}
 					totalBytes += 3 + int64(ws)
 					runEnd++
 				}
-				if runEnd-idx >= 2 {
+				if runEnd-pos >= 2 {
 					slowBranches = append(slowBranches, c.ir.emit(decInstr{op: dBatchCheck, iv: totalBytes}))
-					for k := idx; k < runEnd; k++ {
-						fv := fvs[k]
+					for k := pos; k < runEnd; k++ {
+						fvIdx := specIdxs[k]
+						fv := fvs[fvIdx]
 						ws, isEnum, _ := scalarInfo(fv.Type.T)
 						aux := ws
 						if isEnum == 1 {
@@ -1722,16 +1770,17 @@ func (c *decCompiler) compileStruct(sp int, vt *defs.Type) {
 						if fv.Spec == defs.Required {
 							emitReqMark(fv.ID)
 						}
-						inBatch[k] = true
+						inBatch[fvIdx] = true
 					}
-					idx = runEnd
+					pos = runEnd
 					continue
 				}
 			}
 
-			fv := fvs[idx]
+			fvIdx := specIdxs[pos]
+			fv := fvs[fvIdx]
 			slowBranches = append(slowBranches, c.ir.emit(decInstr{op: dExpectHdr, uv: int32(fv.Type.Tag()), iv: int64(fv.ID)}))
-			bodyPCs[idx] = len(c.ir.ins)
+			bodyPCs[fvIdx] = len(c.ir.ins)
 			if fv.Spec == defs.Required {
 				emitReqMark(fv.ID)
 			}
@@ -1747,7 +1796,7 @@ func (c *decCompiler) compileStruct(sp int, vt *defs.Type) {
 					c.ir.emit(decInstr{op: dSeek, iv: -off})
 				}
 			}
-			idx++
+			pos++
 		}
 		slowBranches = append(slowBranches, c.ir.emit(decInstr{op: dExpectStop}))
 
@@ -1770,7 +1819,7 @@ func (c *decCompiler) compileStruct(sp int, vt *defs.Type) {
 		skipPC := c.ir.emit(decInstr{op: dSkipField})
 		c.ir.emit(decInstr{op: dGoto, to: slowPC})
 
-		// Tiny tag-check stubs jumping into shared field bodies (or inline dScalarAt for batched scalars).
+		// Tiny tag-check stubs jumping into shared field bodies (or inline decode for batched/cold fields).
 		for idx, fv := range fvs {
 			stubPC := len(c.ir.ins)
 			if useSparse {
@@ -1787,8 +1836,26 @@ func (c *decCompiler) compileStruct(sp int, vt *defs.Type) {
 				ws, isEnum, _ := scalarInfo(fv.Type.T)
 				c.ir.emit(decInstr{op: dScalarAt, uv: ws, aux: isEnum, iv: int64(fv.F)})
 				c.ir.emit(decInstr{op: dGoto, to: slowPC})
-			} else {
+			} else if bodyPCs[idx] >= 0 {
 				c.ir.emit(decInstr{op: dGoto, to: bodyPCs[idx]})
+			} else {
+				// Cold field excluded from PGO hot chain: decode out-of-line and return to slowPC.
+				if fv.Spec == defs.Required {
+					emitReqMark(fv.ID)
+				}
+				if ws, isEnum, ok := scalarInfo(fv.Type.T); ok {
+					c.ir.emit(decInstr{op: dScalarAt, uv: ws, aux: isEnum, iv: int64(fv.F)})
+				} else {
+					off := int64(fv.F)
+					if off != 0 {
+						c.ir.emit(decInstr{op: dSeek, iv: off})
+					}
+					c.compileOne(sp+1, fv.Type, fv.Opts)
+					if off != 0 {
+						c.ir.emit(decInstr{op: dSeek, iv: -off})
+					}
+				}
+				c.ir.emit(decInstr{op: dGoto, to: slowPC})
 			}
 		}
 		c.ir.pin(jEnd)
