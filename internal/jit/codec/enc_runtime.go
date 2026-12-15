@@ -547,6 +547,11 @@ func measureFlat(prog *encProg, p unsafe.Pointer) int {
 }
 
 func measureMapRaw(md *mapDesc, rawMap unsafe.Pointer) (int, error) {
+	if swissMapFastReady {
+		if sz, ok, err := swissMeasureMapRaw(md, rawMap); ok {
+			return sz, err
+		}
+	}
 	mapPtr := unsafe.Pointer(&rawMap)
 	// Fast monomorphic paths (zero reflection, native SwissMap).
 	switch md.fast {
@@ -1328,6 +1333,12 @@ func encodeMapRaw(md *mapDesc, buf []byte, w thrift.NocopyWriter, rawMap unsafe.
 	}
 	buf[0] = byte(md.kTag)
 	buf[1] = byte(md.vTag)
+
+	if swissMapFastReady {
+		if n, ok, err := swissEncodeMapRaw(md, buf, w, rawMap); ok {
+			return n, err
+		}
+	}
 
 	switch md.fast {
 	case mapFastStrStr:
