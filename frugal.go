@@ -21,7 +21,6 @@ import (
 	"fmt"
 	stdreflect "reflect"
 
-	"github.com/cloudwego/frugal/internal/defs"
 	"github.com/cloudwego/frugal/internal/reflect"
 	"github.com/cloudwego/gopkg/protocol/thrift"
 )
@@ -110,9 +109,6 @@ func (d *ReusableDecoder) DecodeObject(buf []byte, val interface{}) (int, error)
 		if val != nil {
 			if rv := stdreflect.ValueOf(val); rv.Kind() == stdreflect.Pointer && !rv.IsNil() {
 				rv.Elem().SetZero()
-				if initer, ok := val.(defs.DefaultInitializer); ok {
-					initer.InitDefault()
-				}
 			}
 		}
 		return reflect.Decode(buf, val)
