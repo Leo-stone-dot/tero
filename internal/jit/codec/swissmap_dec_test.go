@@ -119,10 +119,11 @@ func TestSwissMapDecParityAndReuse(t *testing.T) {
 		}
 
 		// 2. Compare against fallback path (swissMapDecFastReady = false).
+		prevReady := swissMapDecFastReady
 		swissMapDecFastReady = false
 		var refDst swissDecAllMaps
 		rn2, err := DecodeObject(buf, &refDst)
-		swissMapDecFastReady = true
+		swissMapDecFastReady = prevReady
 		if err != nil {
 			t.Fatalf("DecodeObject fallback (n=%d): %v", n, err)
 		}

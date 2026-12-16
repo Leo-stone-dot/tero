@@ -131,21 +131,7 @@ type swissABIType struct {
 	PtrToThis   int32
 }
 
-// Mirror of internal/abi.MapType (64-bit, Go 1.26+/1.27 interleaved layout).
-type swissMapType struct {
-	swissABIType
-	Key        *swissABIType
-	Elem       *swissABIType
-	Group      *swissABIType
-	Hasher     func(unsafe.Pointer, uintptr) uintptr
-	GroupSize  uintptr
-	KeysOff    uintptr
-	KeyStride  uintptr
-	ElemsOff   uintptr
-	ElemStride uintptr
-	ElemOff    uintptr
-	Flags      uint32
-}
+// swissMapType is defined in swissmap_abi_go124.go (Go 1.24-1.25) and swissmap_abi_go126.go (Go 1.26+).
 
 var (
 	swissSeedCounter atomic.Uint64
@@ -184,11 +170,11 @@ func swissExtractMapType[K comparable, V any]() (*swissMapType, bool) {
 	if wantKeysOff != 8 || unsafe.Offsetof(slot.elem) != unsafe.Sizeof(k) {
 		return nil, false
 	}
-	if mt.KeysOff != 8 ||
-		mt.ElemsOff != wantElemsOff ||
-		mt.KeyStride != wantKeyStride ||
-		mt.ElemStride != mt.KeyStride ||
-		mt.GroupSize != 8+8*mt.KeyStride ||
+	if mt.keysOff() != 8 ||
+		mt.elemsOff() != wantElemsOff ||
+		mt.keyStride() != wantKeyStride ||
+		mt.elemStride() != mt.keyStride() ||
+		mt.GroupSize != 8+8*mt.keyStride() ||
 		mt.GroupSize != wantGroupSize ||
 		mt.Group.Size_ != mt.GroupSize ||
 		mt.Flags&(swissMapFlagIndirectKey|swissMapFlagIndirectElem) != 0 {
@@ -359,11 +345,11 @@ func swissVerifyConcreteLayout[K comparable, V any](mt *swissMapType, wantElemPt
 	return mt.Key.Size_ == unsafe.Sizeof(k) &&
 		mt.Elem.Size_ == unsafe.Sizeof(v) &&
 		mt.Elem.PtrBytes == wantElemPtrBytes &&
-		mt.KeysOff == 8 &&
-		mt.ElemsOff == wantElemsOff &&
-		mt.KeyStride == wantKeyStride &&
-		mt.ElemStride == mt.KeyStride &&
-		mt.GroupSize == 8+8*mt.KeyStride &&
+		mt.keysOff() == 8 &&
+		mt.elemsOff() == wantElemsOff &&
+		mt.keyStride() == wantKeyStride &&
+		mt.elemStride() == mt.keyStride() &&
+		mt.GroupSize == 8+8*mt.keyStride() &&
 		mt.GroupSize == wantGroupSize &&
 		mt.Group.Size_ == mt.GroupSize &&
 		mt.Flags&(swissMapFlagIndirectKey|swissMapFlagIndirectElem) == 0
