@@ -119,6 +119,12 @@ type DecodeCtx struct {
 	StrSlabCap   int64
 	ArenaPtr     uintptr
 	ArenaUsed    uint64
+	MapSlabPtr   uintptr
+	MapSlabPos   int64
+	MapSlabEnd   int64
+	PendMapPtr   uintptr
+	PendMapPos   int64
+	PendMapEnd   int64
 	ReqBits      [4]uint64
 	InlineStack  [DecInlineStackCap]DecFrame
 	InlineWrites [InlineWriteCap]PtrWrite
@@ -185,8 +191,14 @@ const (
 	DecOffStrSlabCap   = 184
 	DecOffArenaPtr     = 192
 	DecOffArenaUsed    = 200
-	DecOffReqBits      = 208
-	DecOffInlineStack  = 240
+	DecOffMapSlabPtr   = 208
+	DecOffMapSlabPos   = 216
+	DecOffMapSlabEnd   = 224
+	DecOffPendMapPtr   = 232
+	DecOffPendMapPos   = 240
+	DecOffPendMapEnd   = 248
+	DecOffReqBits      = 256
+	DecOffInlineStack  = 288
 	DecOffInlineWrites = DecOffInlineStack + DecInlineStackCap*DecFrameSize
 )
 
@@ -262,6 +274,12 @@ func init() {
 	mustEq("DecodeCtx.StrSlabPos", unsafe.Offsetof(dc.StrSlabPos), DecOffStrSlabPos)
 	mustEq("DecodeCtx.ArenaPtr", unsafe.Offsetof(dc.ArenaPtr), DecOffArenaPtr)
 	mustEq("DecodeCtx.ArenaUsed", unsafe.Offsetof(dc.ArenaUsed), DecOffArenaUsed)
+	mustEq("DecodeCtx.MapSlabPtr", unsafe.Offsetof(dc.MapSlabPtr), DecOffMapSlabPtr)
+	mustEq("DecodeCtx.MapSlabPos", unsafe.Offsetof(dc.MapSlabPos), DecOffMapSlabPos)
+	mustEq("DecodeCtx.MapSlabEnd", unsafe.Offsetof(dc.MapSlabEnd), DecOffMapSlabEnd)
+	mustEq("DecodeCtx.PendMapPtr", unsafe.Offsetof(dc.PendMapPtr), DecOffPendMapPtr)
+	mustEq("DecodeCtx.PendMapPos", unsafe.Offsetof(dc.PendMapPos), DecOffPendMapPos)
+	mustEq("DecodeCtx.PendMapEnd", unsafe.Offsetof(dc.PendMapEnd), DecOffPendMapEnd)
 	mustEq("DecodeCtx.StrSlabCap", unsafe.Offsetof(dc.StrSlabCap), DecOffStrSlabCap)
 	mustEq("DecodeCtx.ReqBits", unsafe.Offsetof(dc.ReqBits), DecOffReqBits)
 	mustEq("DecodeCtx.InlineStack", unsafe.Offsetof(dc.InlineStack), DecOffInlineStack)

@@ -29,6 +29,7 @@ import (
 	"unsafe"
 
 	"github.com/cloudwego/frugal/internal/defs"
+	"github.com/cloudwego/frugal/internal/jit/vm"
 )
 
 // swissMapDecFastReady is set to true in init() only after strict runtime
@@ -377,6 +378,8 @@ func swissVerifyMapDesc(rt reflect.Type, fast mapFastKind) bool {
 		return false
 	}
 	switch fast {
+	case mapFastStrStr:
+		return swissVerifyConcreteLayout[string, string](mt, unsafe.Sizeof(unsafe.Pointer(nil)))
 	case mapFastStrPtr:
 		return swissVerifyConcreteLayout[string, unsafe.Pointer](mt, unsafe.Sizeof(unsafe.Pointer(nil)))
 	case mapFastI64Ptr:
@@ -455,6 +458,14 @@ func swissVerifyInteropPtr(hasherStr, hasherI64 func(unsafe.Pointer, uintptr) ui
 
 func init() {
 	if unsafe.Sizeof(swissMapHdr{}) != 48 {
+		return
+	}
+	var bSS swissMapBundle[string, string]
+	if unsafe.Sizeof(bSS) != swissStrStrBundleSize ||
+		unsafe.Offsetof(bSS.grp) != 48 ||
+		unsafe.Offsetof(bSS.grp.slots) != 8 ||
+		unsafe.Sizeof(bSS.grp.slots[0]) != swissStrStrSlotStride ||
+		unsafe.Sizeof(pendingSwissStrStr{}) != pendingSwissStrStrSz {
 		return
 	}
 	swissSeedCounter.Store(maphash.Bytes(maphash.MakeSeed(), nil))
@@ -660,6 +671,80 @@ func swissAcquireSmallStrStr(slab *noscanSlab, stash *reuseStash, rtKey uintptr)
 	b.hdr.seed = slab.nextSwissSeed()
 	b.hdr.dirPtr = unsafe.Pointer(&b.grp)
 	return unsafe.Pointer(&b.hdr), &b.hdr, &b.grp, true
+}
+
+func syncMapSlabCtx(ctx *vm.DecodeCtx, slab *noscanSlab) {
+	if slab.swiss.ssPos >= len(slab.swiss.ssBundles) {
+		slab.swiss.ssBundles = make([]swissMapBundle[string, string], swissMapBundleCap)
+		slab.swiss.ssPos = 0
+	}
+	ctx.MapSlabPtr = uintptr(unsafe.Pointer(&slab.swiss.ssBundles[0]))
+	ctx.MapSlabPos = int64(slab.swiss.ssPos) * swissStrStrBundleSize
+	ctx.MapSlabEnd = int64(len(slab.swiss.ssBundles)) * swissStrStrBundleSize
+}
+
+func syncMapSlabPosFromCtx(ctx *vm.DecodeCtx, slab *noscanSlab) {
+	if ctx.MapSlabEnd != 0 {
+		slab.swiss.ssPos = int(ctx.MapSlabPos / swissStrStrBundleSize)
+	}
+}
+
+// finalizePendingSwissStrStr completes all JIT-decoded small map[string]string
+// bundles in a single tight Go loop: hashes keys, resolves duplicates, fills
+// SwissMap ctrl/header fields, and writes the map header pointer into each
+// destination field with a standard Go write barrier.
+func finalizePendingSwissStrStr(pend []pendingSwissStrStr, objs []unsafe.Pointer, slab *noscanSlab, arenaBase unsafe.Pointer) {
+	bundles := slab.swiss.ssBundles
+	if len(bundles) == 0 {
+		return
+	}
+	base := unsafe.Pointer(&bundles[0])
+	hasher := swissHashStr
+	for idx := range pend {
+		p := &pend[idx]
+		b := (*swissMapBundle[string, string])(unsafe.Add(base, uintptr(p.bundlePos)))
+		cnt := int(b.hdr.used)
+		seed := slab.nextSwissSeed()
+		b.hdr.seed = seed
+		b.hdr.dirPtr = unsafe.Pointer(&b.grp)
+		grp := &b.grp
+		ctrl := uint64(swissDecBitsetMSB)
+		filled := 0
+		for i := 0; i < cnt; i++ {
+			h := hasher(unsafe.Pointer(&grp.slots[i].key), seed)
+			h2Byte := uint8(h & 0x7f)
+			if filled > 0 {
+				v := ctrl ^ (swissDecBitsetLSB * uint64(h2Byte))
+				match := (v - swissDecBitsetLSB) &^ v & swissDecBitsetMSB
+				dup := false
+				for match != 0 {
+					slotIdx := bits.TrailingZeros64(match) >> 3
+					if grp.slots[slotIdx].key == grp.slots[i].key {
+						grp.slots[slotIdx].elem = grp.slots[i].elem
+						dup = true
+						break
+					}
+					match &= match - 1
+				}
+				if dup {
+					continue
+				}
+			}
+			if filled != i {
+				grp.slots[filled] = grp.slots[i]
+			}
+			shift := uint(filled) << 3
+			ctrl = (ctrl &^ (0xff << shift)) | (uint64(h2Byte) << shift)
+			filled++
+		}
+		for j := filled; j < cnt; j++ {
+			grp.slots[j] = swissDecSlot[string, string]{}
+		}
+		grp.ctrls = ctrl
+		b.hdr.used = uint64(filled)
+		dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, p.objIdx), uintptr(p.fieldOff))
+		*(*unsafe.Pointer)(dst) = unsafe.Pointer(&b.hdr)
+	}
 }
 
 func swissAcquireSmall[K comparable, V any](slab *noscanSlab, stash *reuseStash, rtKey uintptr) (unsafe.Pointer, *swissMapHdr, *swissDecGroup[K, V], bool) {

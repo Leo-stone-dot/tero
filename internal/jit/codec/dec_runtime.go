@@ -87,8 +87,39 @@ type decProg struct {
 	opts        opts.Options
 	reusePlan   atomic.Pointer[reusePlan]
 	decSlabHint atomic.Uint32 // adaptive per-struct noscanSlab size hint
-	pgoCalls    atomic.Uint32 // Tier-0 sample counter (0 = Tier-1 done or ineligible)
-	pgoEligible bool          // true for structs with >= 8 fields
+	pgoCalls         atomic.Uint32 // Tier-0 sample counter (0 = Tier-1 done or ineligible)
+	pgoEligible      bool          // true for structs with >= 8 fields
+	hasFastStrStrMap bool          // true if prog has any JIT-inlineable map[string]string
+}
+
+const (
+	swissStrStrBundleSize = 312
+	swissStrStrSlotsOff   = 56 // 48 (swissMapHdr) + 8 (ctrls)
+	swissStrStrSlotStride = 32
+	pendingSwissStrStrCap = 64
+	pendingSwissStrStrSz  = 16
+)
+
+// pendingSwissStrStr records a JIT-decoded small map[string]string bundle
+// awaiting Go-side hashing, deduplication, and write-barrier pointer store.
+// Pure integers (zero Go pointers) so JIT can write directly without GC barriers.
+type pendingSwissStrStr struct {
+	objIdx    uint32 // 0
+	fieldOff  uint32 // 4
+	bundlePos uint32 // 8: byte offset into slab.swiss.ssBundles
+	_         uint32 // 12
+}
+
+func hasFastStrStrMap(maps []*mapDesc) bool {
+	if !swissMapDecFastReady {
+		return false
+	}
+	for _, md := range maps {
+		if md.fast == mapFastStrStr && md.swissOK {
+			return true
+		}
+	}
+	return false
 }
 
 // buildDerefArena synthesizes a single GC-exact Go struct type via reflect.StructOf
@@ -203,8 +234,9 @@ func resolveDecoder(elemKey uintptr, elemType reflect.Type, o opts.Options) (*de
 			initFns:     ir.initFns,
 			reqs:        ir.reqs,
 			topInit:     ir.topInit,
-			opts:        o,
-			pgoEligible: pgoElig,
+			opts:             o,
+			pgoEligible:      pgoElig,
+			hasFastStrStrMap: hasFastStrStrMap(ir.maps),
 		}, nil
 	})
 	return p, err
@@ -246,8 +278,9 @@ func PretouchDecoder(elemType reflect.Type, o opts.Options) (map[reflect.Type]st
 			initFns:     ir.initFns,
 			reqs:        ir.reqs,
 			topInit:     ir.topInit,
-			opts:        o,
-			pgoEligible: pgoElig,
+			opts:             o,
+			pgoEligible:      pgoElig,
+			hasFastStrStrMap: hasFastStrStrMap(ir.maps),
 		}, nil
 	})
 	return defers, err
@@ -338,9 +371,10 @@ func (s *noscanSlab) allocStrSlot() unsafe.Pointer {
 }
 
 type decCtxBuf struct {
-	ctx  vm.DecodeCtx
-	objs []unsafe.Pointer
-	next *decCtxBuf
+	ctx      vm.DecodeCtx
+	objs     []unsafe.Pointer
+	pendMaps [pendingSwissStrStrCap]pendingSwissStrStr
+	next     *decCtxBuf
 }
 
 func (b *decCtxBuf) getChild(depth int) *decCtxBuf {
@@ -648,8 +682,9 @@ func maybePromoteDecoderPGO(oldProg *decProg, ptrKey uintptr, frame []byte) {
 		initFns:     ir.initFns,
 		reqs:        ir.reqs,
 		topInit:     ir.topInit,
-		opts:        oldProg.opts,
-		pgoEligible: false,
+		opts:             oldProg.opts,
+		pgoEligible:      false,
+		hasFastStrStrMap: hasFastStrStrMap(ir.maps),
 	}
 	tier1.decSlabHint.Store(oldProg.decSlabHint.Load())
 	if rp := oldProg.reusePlan.Load(); rp != nil {
@@ -802,6 +837,21 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 	ctx.ArenaPtr = 0
 	ctx.ArenaUsed = 0
 	syncStrSlabCtx(ctx, slab)
+	if prog.hasFastStrStrMap {
+		if stash == nil {
+			syncMapSlabCtx(ctx, slab)
+			ctx.PendMapPtr = uintptr(unsafe.Pointer(&cur.pendMaps[0]))
+			ctx.PendMapPos = 0
+			ctx.PendMapEnd = pendingSwissStrStrCap * pendingSwissStrStrSz
+		} else {
+			ctx.MapSlabPtr = 0
+			ctx.MapSlabPos = 0
+			ctx.MapSlabEnd = 0
+			ctx.PendMapPtr = 0
+			ctx.PendMapPos = 0
+			ctx.PendMapEnd = 0
+		}
+	}
 
 	var dynStack []vm.DecFrame
 	var reqStack []multiReqState
@@ -823,6 +873,15 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 		}
 		slab.pos = int(ctx.SlabPos)
 		slab.strPos = int(ctx.StrSlabPos >> 4)
+		if prog.hasFastStrStrMap && stash == nil {
+			syncMapSlabPosFromCtx(ctx, slab)
+			if ctx.PendMapPos != 0 {
+				if exit != vm.ExitError {
+					finalizePendingSwissStrStr(cur.pendMaps[:ctx.PendMapPos>>4], objs, slab, arenaBase)
+				}
+				ctx.PendMapPos = 0
+			}
+		}
 
 		switch exit {
 		case vm.ExitDone:
@@ -1177,6 +1236,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			if len(slab.strBuf) > 0 && (uintptr(unsafe.Pointer(unsafe.SliceData(slab.strBuf))) != ctx.StrSlabPtr || int64(slab.strPos)*16 != ctx.StrSlabPos) {
 				syncStrSlabCtx(ctx, slab)
 			}
+			if prog.hasFastStrStrMap && stash == nil {
+				syncMapSlabCtx(ctx, slab)
+			}
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
 		case vm.ExitDecodeDefer:
@@ -1210,6 +1272,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			ctx.SlabPos = int64(slab.pos)
 			ctx.SlabCap = int64(len(slab.buf))
 			syncStrSlabCtx(ctx, slab)
+			if prog.hasFastStrStrMap && stash == nil {
+				syncMapSlabCtx(ctx, slab)
+			}
 			pc = prog.entryPC + uintptr(ctx.ResumeOff)
 
 		case vm.ExitSkipField:

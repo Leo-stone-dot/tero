@@ -21,6 +21,7 @@ package codec
 import (
 	"unsafe"
 
+	"github.com/cloudwego/frugal/internal/defs"
 	"github.com/cloudwego/frugal/internal/jit/vm"
 )
 
@@ -2062,12 +2063,17 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.bind(lRes)
 		g.emitLoadCtx()
 	case dDecodeMap:
-		g.a.movImm(aX1, uint64(in.iv))
-		g.a.str(aX1, d64CTX, vm.DecOffArg0)
-		lRes := g.a.newLabel()
-		g.emitVMExit(vm.ExitDecodeMap, lRes)
-		g.a.bind(lRes)
-		g.emitLoadCtx()
+		md := g.ir.maps[in.iv]
+		if swissMapDecFastReady && md.fast == mapFastStrStr && md.swissOK {
+			g.emitDecodeMapStrStrFast(in.iv)
+		} else {
+			g.a.movImm(aX1, uint64(in.iv))
+			g.a.str(aX1, d64CTX, vm.DecOffArg0)
+			lRes := g.a.newLabel()
+			g.emitVMExit(vm.ExitDecodeMap, lRes)
+			g.a.bind(lRes)
+			g.emitLoadCtx()
+		}
 	case dDecodeDefer:
 		g.a.movImm(aX1, uint64(in.iv))
 		g.a.str(aX1, d64CTX, vm.DecOffArg0)
@@ -2095,4 +2101,128 @@ func (g *decGenA64) emitBinarySearch(ids, tgts []int, lDefault int) {
 	g.emitBinarySearch(ids[:mid], tgts[:mid], lDefault)
 	g.a.bind(lRight)
 	g.emitBinarySearch(ids[mid+1:], tgts[mid+1:], lDefault)
+}
+
+// emitDecodeMapStrStrFast emits a zero-VM-exit inline decoder for small (1..8 entries)
+// map[string]string fields into a pre-allocated SwissMap bundle slab, recording the
+// bundle in PendMap for deferred batch hashing & write-barrier commit in Go.
+func (g *decGenA64) emitDecodeMapStrStrFast(mapIdx int64) {
+	const (
+		rScanIC  = aX5
+		rTotal   = aX6
+		rCnt     = aX8
+		rRem     = aX9
+		rBundle  = aX10
+		rHdrPtr  = aX11
+		rMapPos  = aX12
+		rPendPos = aX13
+	)
+	lSlow := g.a.newLabel()
+	lRes := g.a.newLabel()
+	lDone := g.a.newLabel()
+	lScanLoop := g.a.newLabel()
+	lCopyLoop := g.a.newLabel()
+	lEmptyStr := g.a.newLabel()
+	lNextStr := g.a.newLabel()
+
+	// 1. Capacity & wire header checks (any failure falls back cleanly with zero side effects).
+	g.a.ldr(rPendPos, d64CTX, vm.DecOffPendMapPos)
+	g.a.ldr(aX0, d64CTX, vm.DecOffPendMapEnd)
+	g.a.cmpReg(rPendPos, aX0)
+	g.a.bCond(aHS, lSlow)
+
+	g.a.ldr(rMapPos, d64CTX, vm.DecOffMapSlabPos)
+	g.a.ldr(aX0, d64CTX, vm.DecOffMapSlabEnd)
+	g.a.addImm(aX1, rMapPos, swissStrStrBundleSize, aX7)
+	g.a.cmpReg(aX1, aX0)
+	g.a.bCond(aHI, lSlow)
+
+	g.a.addImm(rScanIC, d64IC, 6, aX7)
+	g.a.cmpReg(rScanIC, d64BLEN)
+	g.a.bCond(aHI, lSlow)
+
+	g.a.addReg(aX0, d64BUF, d64IC)
+	g.a.ldrh(aX1, aX0, 0)
+	g.a.cmpImm(aX1, uint64(defs.T_string)|(uint64(defs.T_string)<<8), aX7)
+	g.a.bCond(aNE, lSlow)
+
+	g.a.ldurw(rCnt, aX0, 2)
+	g.a.rev32(rCnt, rCnt)
+	g.a.subImm(aX1, rCnt, 1, aX7)
+	g.a.cmpImm(aX1, 8, aX7)
+	g.a.bCond(aHS, lSlow)
+
+	// 2. Pre-scan all 2*cnt string lengths to validate buffer bounds and total slab space.
+	g.a.lslImm(rRem, rCnt, 1)
+	g.a.movImm(rTotal, 0)
+	g.a.bind(lScanLoop)
+	g.a.addImm(aX1, rScanIC, 4, aX7)
+	g.a.cmpReg(aX1, d64BLEN)
+	g.a.bCond(aHI, lSlow)
+	g.a.ldrwReg(aX0, d64BUF, rScanIC)
+	g.a.rev32(aX0, aX0)
+	g.a.tbnz(aX0, 31, lSlow)
+	g.a.addReg(rScanIC, aX1, aX0)
+	g.a.cmpReg(rScanIC, d64BLEN)
+	g.a.bCond(aHI, lSlow)
+	g.a.addReg(rTotal, rTotal, aX0)
+	g.a.subImm(rRem, rRem, 1, aX7)
+	g.a.cbnz(rRem, lScanLoop)
+
+	g.a.addReg(aX0, d64SPOS, rTotal)
+	g.a.cmpReg(aX0, d64SCAP)
+	g.a.bCond(aHI, lSlow)
+
+	// 3. Copy all 2*cnt strings into noscanSlab and write string headers into bundle.grp.slots.
+	g.a.addImm(d64IC, d64IC, 6, aX7)
+	g.a.ldr(rBundle, d64CTX, vm.DecOffMapSlabPtr)
+	g.a.addReg(rBundle, rBundle, rMapPos)
+	g.a.addImm(rHdrPtr, rBundle, swissStrStrSlotsOff, aX7)
+	g.a.lslImm(rRem, rCnt, 1)
+
+	g.a.bind(lCopyLoop)
+	g.a.ldrwReg(aX2, d64BUF, d64IC)
+	g.a.rev32(aX2, aX2)
+	g.a.addImm(d64IC, d64IC, 4, aX7)
+	g.a.cbz(aX2, lEmptyStr)
+
+	g.a.addReg(aX0, d64SLAB, d64SPOS)
+	g.a.str(aX0, rHdrPtr, 0)
+	g.a.str(aX2, rHdrPtr, 8)
+	g.a.addReg(aX1, d64BUF, d64IC)
+	g.a.addReg(d64IC, d64IC, aX2)
+	g.a.addReg(d64SPOS, d64SPOS, aX2)
+	emitInlineCopyA64(&g.a, aX0, aX1, aX2)
+	g.a.b(lNextStr)
+
+	g.a.bind(lEmptyStr)
+	g.a.str(aXZR, rHdrPtr, 0)
+	g.a.str(aXZR, rHdrPtr, 8)
+
+	g.a.bind(lNextStr)
+	g.a.addImm(rHdrPtr, rHdrPtr, 16, aX7)
+	g.a.subImm(rRem, rRem, 1, aX7)
+	g.a.cbnz(rRem, lCopyLoop)
+
+	// 4. Commit bundle count, advance MapSlabPos, and append pending entry {ObjIdx|ObjOff, mapPos}.
+	g.a.str(rCnt, rBundle, 0)
+	g.a.addImm(aX0, rMapPos, swissStrStrBundleSize, aX7)
+	g.a.str(aX0, d64CTX, vm.DecOffMapSlabPos)
+	g.a.ldr(aX0, d64CTX, vm.DecOffPendMapPtr)
+	g.a.addReg(aX0, aX0, rPendPos)
+	g.a.str(d64OBJ, aX0, 0)
+	g.a.strw(rMapPos, aX0, 8)
+	g.a.addImm(rPendPos, rPendPos, pendingSwissStrStrSz, aX7)
+	g.a.str(rPendPos, d64CTX, vm.DecOffPendMapPos)
+	g.a.b(lDone)
+
+	// 5. Slow fallback: ExitDecodeMap.
+	g.a.bind(lSlow)
+	g.a.movImm(aX1, uint64(mapIdx))
+	g.a.str(aX1, d64CTX, vm.DecOffArg0)
+	g.emitVMExit(vm.ExitDecodeMap, lRes)
+	g.a.bind(lRes)
+	g.emitLoadCtx()
+
+	g.a.bind(lDone)
 }

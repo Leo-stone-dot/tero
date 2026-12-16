@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -744,6 +745,289 @@ func TestSwissMapDecPtrAndSliceGCStress(t *testing.T) {
 				if reuseDst.StrPtr["pk_5"].ID != 6 || reuseDst.I64Ptr[105].ID != 205 || len(reuseDst.I64ListPtr[505]) != 2 {
 					t.Errorf("g=%d i=%d corrupted reuse decode", id, i)
 					return
+				}
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	stop.Store(true)
+	gcWG.Wait()
+}
+
+type swissH6Item struct {
+	ID   int64             `frugal:"1,default,i64"`
+	Meta map[string]string `frugal:"2,default,map<string:string>"`
+	Note string            `frugal:"3,default,string"`
+}
+
+type swissH6List struct {
+	Items []*swissH6Item `frugal:"1,default,list<swissH6Item>"`
+}
+
+func appendWireStrStrMapField(b []byte, fid uint16, kTag, vTag byte, pairs [][2]string) []byte {
+	b = append(b, 13, byte(fid>>8), byte(fid)) // T_map = 13
+	b = append(b, kTag, vTag)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(pairs)))
+	for _, kv := range pairs {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(kv[0])))
+		b = append(b, kv[0]...)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(kv[1])))
+		b = append(b, kv[1]...)
+	}
+	return b
+}
+
+func TestSwissMapDecH6ZeroExitEdgeCases(t *testing.T) {
+	// 1. Sizes n = 0, 1, 2, 7, 8, 9, 20.
+	for _, n := range []int{0, 1, 2, 7, 8, 9, 20} {
+		src := &swissH6Item{
+			ID:   int64(n),
+			Meta: make(map[string]string, n),
+			Note: "tail",
+		}
+		for i := 0; i < n; i++ {
+			src.Meta[fmt.Sprintf("k_%d", i)] = fmt.Sprintf("v_%d", i)
+		}
+		buf := make([]byte, EncodedSize(src))
+		wn, err := EncodeObject(buf, nil, src)
+		if err != nil {
+			t.Fatalf("n=%d EncodeObject: %v", n, err)
+		}
+		var dst swissH6Item
+		rn, err := DecodeObject(buf[:wn], &dst)
+		if err != nil || rn != wn {
+			t.Fatalf("n=%d DecodeObject: rn=%d wn=%d err=%v", n, rn, wn, err)
+		}
+		if !reflect.DeepEqual(src, &dst) {
+			t.Fatalf("n=%d mismatch:\ngot:  %#v\nwant: %#v", n, dst, *src)
+		}
+		// Interop check: mutate & grow decoded map.
+		dst.Meta["extra_new"] = "ok"
+		if dst.Meta["extra_new"] != "ok" || len(dst.Meta) != n+1 {
+			t.Fatalf("n=%d post-decode map mutation failed", n)
+		}
+	}
+
+	// 2. Duplicate keys on wire: 8 entries collapsing to 2 unique keys (with compaction).
+	{
+		pairs := [][2]string{
+			{"a", "1"}, {"b", "2"}, {"a", "3"}, {"b", "4"},
+			{"a", "5"}, {"b", "6"}, {"a", "7"}, {"b", "8"},
+		}
+		wire := appendWireStrStrMapField(nil, 2, 11, 11, pairs)
+		wire = append(wire, 0) // T_stop
+		var dst swissH6Item
+		if _, err := DecodeObject(wire, &dst); err != nil {
+			t.Fatalf("dup 8->2 decode failed: %v", err)
+		}
+		want := map[string]string{"a": "7", "b": "8"}
+		if !reflect.DeepEqual(dst.Meta, want) {
+			t.Fatalf("dup 8->2 got %#v want %#v", dst.Meta, want)
+		}
+		// Verify grow + range on compacted map.
+		for i := 0; i < 12; i++ {
+			dst.Meta[fmt.Sprintf("g%d", i)] = "x"
+		}
+		if len(dst.Meta) != 14 || dst.Meta["a"] != "7" || dst.Meta["b"] != "8" {
+			t.Fatalf("dup 8->2 grow failed: len=%d", len(dst.Meta))
+		}
+	}
+
+	// 3. Duplicate keys followed by unique key (tests compaction & trailing zeroing).
+	{
+		pairs := [][2]string{
+			{"dup", "old"}, {"dup", "new"}, {"after", "val"},
+		}
+		wire := appendWireStrStrMapField(nil, 2, 11, 11, pairs)
+		wire = append(wire, 0)
+		var dst swissH6Item
+		if _, err := DecodeObject(wire, &dst); err != nil {
+			t.Fatalf("dup+unique decode failed: %v", err)
+		}
+		want := map[string]string{"dup": "new", "after": "val"}
+		if !reflect.DeepEqual(dst.Meta, want) {
+			t.Fatalf("dup+unique got %#v want %#v", dst.Meta, want)
+		}
+	}
+
+	// 4. Empty keys and empty values.
+	{
+		pairs := [][2]string{
+			{"", ""}, {"nonempty", ""}, {"", "override"}, {"k2", "v2"},
+		}
+		wire := appendWireStrStrMapField(nil, 2, 11, 11, pairs)
+		wire = append(wire, 0)
+		var dst swissH6Item
+		if _, err := DecodeObject(wire, &dst); err != nil {
+			t.Fatalf("empty strings decode failed: %v", err)
+		}
+		want := map[string]string{"": "override", "nonempty": "", "k2": "v2"}
+		if !reflect.DeepEqual(dst.Meta, want) {
+			t.Fatalf("empty strings got %#v want %#v", dst.Meta, want)
+		}
+	}
+
+	// 5. Long strings (>4KB) triggering slab fallback.
+	{
+		bigVal := strings.Repeat("Z", 5000)
+		src := &swissH6Item{
+			ID:   42,
+			Meta: map[string]string{"big": bigVal, "small": "ok"},
+			Note: "after-big",
+		}
+		buf := make([]byte, EncodedSize(src))
+		wn, err := EncodeObject(buf, nil, src)
+		if err != nil {
+			t.Fatalf("long string encode: %v", err)
+		}
+		var dst swissH6Item
+		if _, err := DecodeObject(buf[:wn], &dst); err != nil {
+			t.Fatalf("long string decode: %v", err)
+		}
+		if !reflect.DeepEqual(src, &dst) {
+			t.Fatalf("long string mismatch")
+		}
+	}
+
+	// 6. Truncated wire mid-map at every byte boundary.
+	{
+		pairs := [][2]string{{"alpha", "one"}, {"beta", "two"}, {"gamma", "three"}}
+		wire := appendWireStrStrMapField(nil, 2, 11, 11, pairs)
+		wire = append(wire, 0)
+		for cut := 1; cut < len(wire); cut++ {
+			var dst swissH6Item
+			if _, err := DecodeObject(wire[:cut], &dst); err == nil {
+				t.Fatalf("cut=%d expected EOF error, got nil", cut)
+			}
+		}
+		// Verify subsequent valid decode is uncorrupted.
+		var okDst swissH6Item
+		if _, err := DecodeObject(wire, &okDst); err != nil {
+			t.Fatalf("post-EOF decode failed: %v", err)
+		}
+		if len(okDst.Meta) != 3 || okDst.Meta["gamma"] != "three" {
+			t.Fatalf("post-EOF decode corrupted: %#v", okDst.Meta)
+		}
+	}
+
+	// 7. Wrong key/val wire tags & negative string length.
+	{
+		badTagWire := appendWireStrStrMapField(nil, 2, 8, 11, [][2]string{{"a", "b"}}) // key tag = T_i32 (8)
+		badTagWire = append(badTagWire, 0)
+		var dst swissH6Item
+		if _, err := DecodeObject(badTagWire, &dst); err == nil {
+			t.Fatalf("expected type error for wrong key tag")
+		}
+
+		badValTagWire := appendWireStrStrMapField(nil, 2, 11, 8, [][2]string{{"a", "b"}})
+		badValTagWire = append(badValTagWire, 0)
+		if _, err := DecodeObject(badValTagWire, &dst); err == nil {
+			t.Fatalf("expected type error for wrong val tag")
+		}
+
+		negLenWire := []byte{13, 0, 2, 11, 11, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xf0, 0}
+		if _, err := DecodeObject(negLenWire, &dst); err == nil {
+			t.Fatalf("expected error for negative string length")
+		}
+	}
+
+	// 8. Same map field repeated twice on wire (second overwrites first).
+	{
+		wire := appendWireStrStrMapField(nil, 2, 11, 11, [][2]string{{"first", "1"}})
+		wire = appendWireStrStrMapField(wire, 2, 11, 11, [][2]string{{"second", "2"}, {"third", "3"}})
+		wire = append(wire, 0)
+		var dst swissH6Item
+		if _, err := DecodeObject(wire, &dst); err != nil {
+			t.Fatalf("repeated field decode: %v", err)
+		}
+		want := map[string]string{"second": "2", "third": "3"}
+		if !reflect.DeepEqual(dst.Meta, want) {
+			t.Fatalf("repeated field got %#v want %#v", dst.Meta, want)
+		}
+	}
+
+	// 9. ListOfPtrStructs with 64 and 100 maps (exceeds both 16-bundle MapSlab & 64-entry pendMaps).
+	for _, listLen := range []int{64, 100} {
+		src := &swissH6List{Items: make([]*swissH6Item, listLen)}
+		for i := 0; i < listLen; i++ {
+			m := make(map[string]string, (i%8)+1)
+			for j := 0; j < (i%8)+1; j++ {
+				m[fmt.Sprintf("k%d_%d", i, j)] = fmt.Sprintf("v%d_%d", i, j)
+			}
+			src.Items[i] = &swissH6Item{
+				ID:   int64(i),
+				Meta: m,
+				Note: fmt.Sprintf("item_%d", i),
+			}
+		}
+		buf := make([]byte, EncodedSize(src))
+		wn, err := EncodeObject(buf, nil, src)
+		if err != nil {
+			t.Fatalf("listLen=%d EncodeObject: %v", listLen, err)
+		}
+		var dst swissH6List
+		rn, err := DecodeObject(buf[:wn], &dst)
+		if err != nil || rn != wn {
+			t.Fatalf("listLen=%d DecodeObject: rn=%d wn=%d err=%v", listLen, rn, wn, err)
+		}
+		if !reflect.DeepEqual(src, &dst) {
+			t.Fatalf("listLen=%d mismatch", listLen)
+		}
+	}
+}
+
+func TestSwissMapDecH6GCStress(t *testing.T) {
+	src := &swissH6List{Items: make([]*swissH6Item, 80)}
+	for i := range src.Items {
+		src.Items[i] = &swissH6Item{
+			ID: int64(i),
+			Meta: map[string]string{
+				"env":   "prod",
+				"trace": fmt.Sprintf("tr-%04d", i),
+				"zone":  fmt.Sprintf("z-%d", i%4),
+				"empty": "",
+			},
+			Note: strings.Repeat("x", (i%5)*32),
+		}
+	}
+	buf := make([]byte, EncodedSize(src))
+	wn, err := EncodeObject(buf, nil, src)
+	if err != nil {
+		t.Fatalf("EncodeObject: %v", err)
+	}
+	buf = buf[:wn]
+
+	var stop atomic.Bool
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for !stop.Load() {
+			runtime.GC()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 80; iter++ {
+				var dst swissH6List
+				if _, err := DecodeObject(buf, &dst); err != nil {
+					t.Errorf("g=%d iter=%d DecodeObject: %v", id, iter, err)
+					return
+				}
+				if len(dst.Items) != 80 {
+					t.Errorf("g=%d iter=%d len=%d", id, iter, len(dst.Items))
+					return
+				}
+				for i, it := range dst.Items {
+					if it.Meta["env"] != "prod" || it.Meta["trace"] != fmt.Sprintf("tr-%04d", i) || it.Meta["empty"] != "" {
+						t.Errorf("g=%d iter=%d item=%d corrupted: %#v", id, iter, i, it.Meta)
+						return
+					}
 				}
 			}
 		}(g)

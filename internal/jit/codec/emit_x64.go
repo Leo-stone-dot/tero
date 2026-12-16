@@ -23,6 +23,7 @@ import (
 	"math"
 	"unsafe"
 
+	"github.com/cloudwego/frugal/internal/defs"
 	"github.com/cloudwego/frugal/internal/jit/vm"
 	"github.com/cloudwego/iasm/expr"
 	"github.com/cloudwego/iasm/x86_64"
@@ -2204,11 +2205,16 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.Link(lRes)
 		g.emitLoadCtx()
 	case dDecodeMap:
-		lRes := g.newLabel("dmres")
-		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
-		g.emitVMExit(vm.ExitDecodeMap, lRes)
-		p.Link(lRes)
-		g.emitLoadCtx()
+		md := g.ir.maps[in.iv]
+		if swissMapDecFastReady && md.fast == mapFastStrStr && md.swissOK {
+			g.emitDecodeMapStrStrFast(in.iv)
+		} else {
+			lRes := g.newLabel("dmres")
+			p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
+			g.emitVMExit(vm.ExitDecodeMap, lRes)
+			p.Link(lRes)
+			g.emitLoadCtx()
+		}
 	case dDecodeDefer:
 		lRes := g.newLabel("ddres")
 		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.DecOffArg0))
@@ -2236,4 +2242,126 @@ func (g *decGenX64) emitBinarySearch(ids, tgts []int, lDef *x86_64.Label) {
 	g.emitBinarySearch(ids[:mid], tgts[:mid], lDef)
 	p.Link(lRight)
 	g.emitBinarySearch(ids[mid+1:], tgts[mid+1:], lDef)
+}
+
+// emitDecodeMapStrStrFast emits a zero-VM-exit inline decoder for small (1..8 entries)
+// map[string]string fields into a pre-allocated SwissMap bundle slab, recording the
+// bundle in PendMap for deferred batch hashing & write-barrier commit in Go.
+func (g *decGenX64) emitDecodeMapStrStrFast(mapIdx int64) {
+	p := g.p
+	lSlow := g.newLabel("dmslow")
+	lRes := g.newLabel("dmres")
+	lDone := g.newLabel("dmdone")
+	lScanLoop := g.newLabel("dmscan")
+	lCopyLoop := g.newLabel("dmcopy")
+	lEmptyStr := g.newLabel("dmempty")
+	lNextStr := g.newLabel("dmnext")
+
+	// 1. Capacity & wire header checks (any failure falls back cleanly with zero side effects).
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffPendMapPos), x86_64.RAX)
+	p.CMPQ(xPtr(x86_64.R15, vm.DecOffPendMapEnd), x86_64.RAX)
+	p.JAE(lSlow)
+
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffMapSlabPos), x86_64.RAX)
+	p.LEAQ(xPtr(x86_64.RAX, swissStrStrBundleSize), x86_64.RDX)
+	p.CMPQ(xPtr(x86_64.R15, vm.DecOffMapSlabEnd), x86_64.RDX)
+	p.JA(lSlow)
+
+	p.LEAQ(xPtr(x86_64.RBX, 6), x86_64.RSI)
+	p.CMPQ(x86_64.R13, x86_64.RSI)
+	p.JA(lSlow)
+
+	p.MOVZWL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.EAX)
+	p.CMPL(int64(defs.T_string)|(int64(defs.T_string)<<8), x86_64.EAX)
+	p.JNE(lSlow)
+
+	p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 2), x86_64.ECX)
+	p.BSWAPL(x86_64.ECX)
+	p.LEAQ(xPtr(x86_64.RCX, -1), x86_64.RAX)
+	p.CMPQ(int64(8), x86_64.RAX)
+	p.JAE(lSlow)
+	p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArg0))
+
+	// 2. Pre-scan all 2*cnt string lengths to validate buffer bounds and total slab space.
+	p.SHLQ(1, x86_64.RCX)
+	p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArg1))
+	p.XORL(x86_64.EDI, x86_64.EDI)
+	p.Link(lScanLoop)
+	p.LEAQ(xPtr(x86_64.RSI, 4), x86_64.RDX)
+	p.CMPQ(x86_64.R13, x86_64.RDX)
+	p.JA(lSlow)
+	p.MOVL(xSib(x86_64.R12, x86_64.RSI, 1, 0), x86_64.EAX)
+	p.BSWAPL(x86_64.EAX)
+	p.TESTL(x86_64.EAX, x86_64.EAX)
+	p.JS(lSlow)
+	p.LEAQ(xSib(x86_64.RDX, x86_64.RAX, 1, 0), x86_64.RSI)
+	p.CMPQ(x86_64.R13, x86_64.RSI)
+	p.JA(lSlow)
+	p.ADDQ(x86_64.RAX, x86_64.RDI)
+	p.SUBQ(int64(1), x86_64.RCX)
+	p.JNZ(lScanLoop)
+
+	p.ADDQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RDI)
+	p.CMPQ(xPtr(x86_64.R15, vm.DecOffSlabCap), x86_64.RDI)
+	p.JA(lSlow)
+
+	// 3. Copy all 2*cnt strings into noscanSlab and write string headers into bundle.grp.slots.
+	p.ADDQ(int64(6), x86_64.RBX)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffMapSlabPtr), x86_64.R11)
+	p.ADDQ(xPtr(x86_64.R15, vm.DecOffMapSlabPos), x86_64.R11)
+	p.ADDQ(int64(swissStrStrSlotsOff), x86_64.R11)
+
+	p.Link(lCopyLoop)
+	p.MOVL(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.ECX)
+	p.BSWAPL(x86_64.ECX)
+	p.ADDQ(int64(4), x86_64.RBX)
+	p.TESTL(x86_64.ECX, x86_64.ECX)
+	p.JZ(lEmptyStr)
+
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPos), x86_64.RAX)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
+	p.ADDQ(x86_64.RAX, x86_64.RDI)
+	p.MOVQ(x86_64.RDI, xPtr(x86_64.R11, 0))
+	p.MOVQ(x86_64.RCX, xPtr(x86_64.R11, 8))
+	p.ADDQ(x86_64.RCX, x86_64.RAX)
+	p.MOVQ(x86_64.RAX, xPtr(x86_64.R15, vm.DecOffSlabPos))
+	p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RSI)
+	p.ADDQ(x86_64.RCX, x86_64.RBX)
+	g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+	p.JMP(lNextStr)
+
+	p.Link(lEmptyStr)
+	p.MOVQ(int64(0), xPtr(x86_64.R11, 0))
+	p.MOVQ(int64(0), xPtr(x86_64.R11, 8))
+
+	p.Link(lNextStr)
+	p.ADDQ(int64(16), x86_64.R11)
+	p.SUBQ(int64(1), xPtr(x86_64.R15, vm.DecOffArg1))
+	p.JNZ(lCopyLoop)
+
+	// 4. Commit bundle count, advance MapSlabPos, and append pending entry {ObjIdx|ObjOff, mapPos}.
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffMapSlabPos), x86_64.RDX)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffMapSlabPtr), x86_64.RAX)
+	p.ADDQ(x86_64.RDX, x86_64.RAX)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffArg0), x86_64.RCX)
+	p.MOVQ(x86_64.RCX, xPtr(x86_64.RAX, 0))
+	p.LEAQ(xPtr(x86_64.RDX, swissStrStrBundleSize), x86_64.RCX)
+	p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffMapSlabPos))
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffPendMapPtr), x86_64.RAX)
+	p.MOVQ(xPtr(x86_64.R15, vm.DecOffPendMapPos), x86_64.RCX)
+	p.ADDQ(x86_64.RCX, x86_64.RAX)
+	p.MOVQ(x86_64.R9, xPtr(x86_64.RAX, 0))
+	p.MOVL(x86_64.EDX, xPtr(x86_64.RAX, 8))
+	p.ADDQ(int64(pendingSwissStrStrSz), x86_64.RCX)
+	p.MOVQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffPendMapPos))
+	p.JMP(lDone)
+
+	// 5. Slow fallback: ExitDecodeMap.
+	p.Link(lSlow)
+	p.MOVQ(mapIdx, xPtr(x86_64.R15, vm.DecOffArg0))
+	g.emitVMExit(vm.ExitDecodeMap, lRes)
+	p.Link(lRes)
+	g.emitLoadCtx()
+
+	p.Link(lDone)
 }

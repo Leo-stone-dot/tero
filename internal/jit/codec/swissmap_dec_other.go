@@ -21,6 +21,8 @@ package codec
 import (
 	"reflect"
 	"unsafe"
+
+	"github.com/cloudwego/frugal/internal/jit/vm"
 )
 
 const swissMapDecFastReady = false
@@ -28,6 +30,12 @@ const swissMapDecFastReady = false
 type swissBundleSlab struct{}
 
 func (b *swissBundleSlab) reset() {}
+
+func syncMapSlabCtx(_ *vm.DecodeCtx, _ *noscanSlab) {}
+
+func syncMapSlabPosFromCtx(_ *vm.DecodeCtx, _ *noscanSlab) {}
+
+func finalizePendingSwissStrStr(_ []pendingSwissStrStr, _ []unsafe.Pointer, _ *noscanSlab, _ unsafe.Pointer) {}
 
 func swissVerifyMapDesc(_ reflect.Type, _ mapFastKind) bool {
 	return false
