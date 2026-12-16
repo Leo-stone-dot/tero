@@ -273,6 +273,14 @@ func (a *a64Asm) rev64(rd, rn a64Reg) {
 	a.emit(0xdac00c00 | (uint32(rn) << 5) | uint32(rd))
 }
 
+func (a *a64Asm) rbit(rd, rn a64Reg) {
+	a.emit(0xdac00000 | (uint32(rn) << 5) | uint32(rd))
+}
+
+func (a *a64Asm) clz(rd, rn a64Reg) {
+	a.emit(0xdac01000 | (uint32(rn) << 5) | uint32(rd))
+}
+
 func (a *a64Asm) ldrq(vt uint32, rn a64Reg, off uint32) {
 	a.emit(0x3dc00000 | ((off >> 4) << 10) | (uint32(rn) << 5) | (vt & 31))
 }

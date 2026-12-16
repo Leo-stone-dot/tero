@@ -24,7 +24,21 @@ import (
 	"github.com/cloudwego/gopkg/protocol/thrift"
 )
 
-const swissMapFastReady = false
+const (
+	swissMapFastReady = false
+	swissMapJITReady  = false
+)
+
+type swissJITSpec struct {
+	slotStride int64
+	valOff     int64
+	keyWire    int64
+	valWire    int64
+}
+
+func swissJITSpecFor(_ *mapDesc) (swissJITSpec, bool) {
+	return swissJITSpec{}, false
+}
 
 func swissMeasureStrStr(_ unsafe.Pointer) int {
 	return 0

@@ -777,41 +777,50 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.Link(lDone)
 	case eMeasureMap:
 		g.flushAll()
-		lNonNil := g.newLabel("mmnn")
-		lDone := g.newLabel("mmdone")
-		lRes := g.newLabel("mmres")
-		p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
-		p.JNE(lNonNil)
-		p.ADDQ(int64(6), x86_64.RBX)
-		p.JMP(lDone)
-		p.Link(lNonNil)
-		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
-		g.emitVMExit(vm.ExitMeasureMap, lRes)
-		p.Link(lRes)
-		g.emitLoadCtx()
-		p.Link(lDone)
+		md := g.ir.maps[in.iv]
+		if spec, ok := swissJITSpecFor(md); ok {
+			g.emitMeasureSwissMap(spec, in.iv)
+		} else {
+			lNonNil := g.newLabel("mmnn")
+			lDone := g.newLabel("mmdone")
+			lRes := g.newLabel("mmres")
+			p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+			p.JNE(lNonNil)
+			p.ADDQ(int64(6), x86_64.RBX)
+			p.JMP(lDone)
+			p.Link(lNonNil)
+			p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
+			g.emitVMExit(vm.ExitMeasureMap, lRes)
+			p.Link(lRes)
+			g.emitLoadCtx()
+			p.Link(lDone)
+		}
 	case eEncodeMap:
 		g.flushAll()
-		lNonNil := g.newLabel("emnn")
-		lDone := g.newLabel("emdone")
-		lRes := g.newLabel("emres")
-		p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
-		p.JNE(lNonNil)
-		p.MOVQ(x86_64.R13, x86_64.RAX)
-		p.SUBQ(x86_64.RBX, x86_64.RAX)
-		p.CMPQ(int64(6), x86_64.RAX)
-		p.JB(g.lNoMem)
 		md := g.ir.maps[in.iv]
-		p.MOVW(int64(uint16(md.kTag)|(uint16(md.vTag)<<8)), xSib(x86_64.R12, x86_64.RBX, 1, 0))
-		p.MOVL(int64(0), xSib(x86_64.R12, x86_64.RBX, 1, 2))
-		p.ADDQ(int64(6), x86_64.RBX)
-		p.JMP(lDone)
-		p.Link(lNonNil)
-		p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
-		g.emitVMExit(vm.ExitEncodeMap, lRes)
-		p.Link(lRes)
-		g.emitLoadCtx()
-		p.Link(lDone)
+		if spec, ok := swissJITSpecFor(md); ok {
+			g.emitEncodeSwissMap(md, spec, in.iv)
+		} else {
+			lNonNil := g.newLabel("emnn")
+			lDone := g.newLabel("emdone")
+			lRes := g.newLabel("emres")
+			p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+			p.JNE(lNonNil)
+			p.MOVQ(x86_64.R13, x86_64.RAX)
+			p.SUBQ(x86_64.RBX, x86_64.RAX)
+			p.CMPQ(int64(6), x86_64.RAX)
+			p.JB(g.lNoMem)
+			p.MOVW(int64(uint16(md.kTag)|(uint16(md.vTag)<<8)), xSib(x86_64.R12, x86_64.RBX, 1, 0))
+			p.MOVL(int64(0), xSib(x86_64.R12, x86_64.RBX, 1, 2))
+			p.ADDQ(int64(6), x86_64.RBX)
+			p.JMP(lDone)
+			p.Link(lNonNil)
+			p.MOVQ(in.iv, xPtr(x86_64.R15, vm.EncOffArg0))
+			g.emitVMExit(vm.ExitEncodeMap, lRes)
+			p.Link(lRes)
+			g.emitLoadCtx()
+			p.Link(lDone)
+		}
 	case eEncodeDefer:
 		g.flushAll()
 		lRes := g.newLabel("edres")
@@ -831,6 +840,284 @@ func (g *encGenX64) emitInstr(in encInstr) {
 		p.Link(lRes)
 		g.emitLoadCtx()
 	}
+}
+
+func (g *encGenX64) emitMulConst(dst, src x86_64.Register64, mult int64) {
+	p := g.p
+	switch mult {
+	case 8:
+		if dst != src {
+			p.MOVQ(src, dst)
+		}
+		p.SHLQ(3, dst)
+	case 12:
+		p.LEAQ(xSib(src, src, 2, 0), dst)
+		p.SHLQ(2, dst)
+	case 16:
+		if dst != src {
+			p.MOVQ(src, dst)
+		}
+		p.SHLQ(4, dst)
+	}
+}
+
+func (g *encGenX64) emitSwissSlotAddr(slotReg, baseReg, idxReg x86_64.Register64, stride int64) {
+	p := g.p
+	switch stride {
+	case 8:
+		p.LEAQ(xSib(baseReg, idxReg, 8, 0), slotReg)
+	case 16:
+		p.SHLQ(4, idxReg)
+		p.LEAQ(xSib(baseReg, idxReg, 1, 0), slotReg)
+	case 24:
+		p.LEAQ(xSib(idxReg, idxReg, 2, 0), idxReg)
+		p.LEAQ(xSib(baseReg, idxReg, 8, 0), slotReg)
+	case 32:
+		p.SHLQ(5, idxReg)
+		p.LEAQ(xSib(baseReg, idxReg, 1, 0), slotReg)
+	}
+}
+
+func (g *encGenX64) emitMeasureSwissMap(spec swissJITSpec, mapIdx int64) {
+	p := g.p
+	lEmpty := g.newLabel("smm_empty")
+	lSlow := g.newLabel("smm_slow")
+	lDone := g.newLabel("smm_done")
+	lRes := g.newLabel("smm_res")
+
+	p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RAX) // hdr
+	p.TESTQ(x86_64.RAX, x86_64.RAX)
+	p.JZ(lEmpty)
+	p.CMPQ(int64(0), xPtr(x86_64.RAX, 24)) // dirLen
+	p.JNE(lSlow)
+	p.MOVQ(xPtr(x86_64.RAX, 0), x86_64.RCX) // used
+	p.TESTQ(x86_64.RCX, x86_64.RCX)
+	p.JZ(lEmpty)
+
+	if spec.keyWire > 0 && spec.valWire > 0 {
+		g.emitMulConst(x86_64.RDX, x86_64.RCX, spec.keyWire+spec.valWire)
+		p.LEAQ(xSib(x86_64.RBX, x86_64.RDX, 1, 6), x86_64.RBX)
+		p.JMP(lDone)
+	} else {
+		p.MOVQ(xPtr(x86_64.RAX, 16), x86_64.R11) // dirPtr
+		p.TESTQ(x86_64.R11, x86_64.R11)
+		p.JZ(lSlow)
+		kFixed := spec.keyWire
+		if kFixed == 0 {
+			kFixed = 4
+		}
+		vFixed := spec.valWire
+		if vFixed == 0 {
+			vFixed = 4
+		}
+		g.emitMulConst(x86_64.RDX, x86_64.RCX, kFixed+vFixed)
+		p.LEAQ(xSib(x86_64.RBX, x86_64.RDX, 1, 6), x86_64.RBX)
+
+		p.MOVQ(xPtr(x86_64.R11, 0), x86_64.R10) // ctrl
+		p.NOTQ(x86_64.R10)
+		p.MOVQ(uint64(0x8080808080808080), x86_64.RAX)
+		p.ANDQ(x86_64.RAX, x86_64.R10) // mask
+		p.JZ(lDone)
+		p.ADDQ(int64(8), x86_64.R11) // slotsBase
+
+		lLoop := g.newLabel("smm_loop")
+		p.Link(lLoop)
+		p.BSFQ(x86_64.R10, x86_64.RAX)
+		p.SHRQ(3, x86_64.RAX)
+		p.LEAQ(xPtr(x86_64.R10, -1), x86_64.RDX)
+		p.ANDQ(x86_64.RDX, x86_64.R10)
+		g.emitSwissSlotAddr(x86_64.RDX, x86_64.R11, x86_64.RAX, spec.slotStride)
+		if spec.keyWire == 0 {
+			p.ADDQ(xPtr(x86_64.RDX, 8), x86_64.RBX)
+		}
+		if spec.valWire == 0 {
+			p.ADDQ(xPtr(x86_64.RDX, int32(spec.valOff+8)), x86_64.RBX)
+		}
+		p.TESTQ(x86_64.R10, x86_64.R10)
+		p.JNZ(lLoop)
+		p.JMP(lDone)
+	}
+
+	p.Link(lEmpty)
+	p.ADDQ(int64(6), x86_64.RBX)
+	p.JMP(lDone)
+
+	p.Link(lSlow)
+	p.MOVQ(mapIdx, xPtr(x86_64.R15, vm.EncOffArg0))
+	g.emitVMExit(vm.ExitMeasureMap, lRes)
+	p.Link(lRes)
+	g.emitLoadCtx()
+
+	p.Link(lDone)
+}
+
+func (g *encGenX64) emitEncodeSwissElem(slotReg x86_64.Register64, slotOff, wire int64) {
+	p := g.p
+	switch wire {
+	case 0: // string (clobbers RAX, RCX, RDX, RSI, RDI)
+		p.MOVQ(xPtr(slotReg, int32(slotOff)), x86_64.RSI)   // src
+		p.MOVQ(xPtr(slotReg, int32(slotOff+8)), x86_64.RCX) // len
+		p.LEAQ(xPtr(x86_64.RCX, 4), x86_64.RDI)             // need = len + 4
+		p.MOVQ(x86_64.R13, x86_64.RAX)
+		p.SUBQ(x86_64.RBX, x86_64.RAX) // rem
+		p.CMPQ(x86_64.RDI, x86_64.RAX)
+		p.JB(g.lNoMem)
+		p.MOVL(x86_64.ECX, x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+		p.LEAQ(xSib(x86_64.R12, x86_64.RBX, 1, 0), x86_64.RDI)
+		p.ADDQ(x86_64.RCX, x86_64.RBX)
+		g.emitInlineCopy(x86_64.RDI, x86_64.RSI, x86_64.RCX)
+	case 4: // i32 / enum (preserves slotReg)
+		p.MOVQ(x86_64.R13, x86_64.RAX)
+		p.SUBQ(x86_64.RBX, x86_64.RAX)
+		p.CMPQ(int64(4), x86_64.RAX)
+		p.JB(g.lNoMem)
+		p.MOVL(xPtr(slotReg, int32(slotOff)), x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(4), x86_64.RBX)
+	case 8: // i64 / float64 (preserves slotReg)
+		p.MOVQ(x86_64.R13, x86_64.RAX)
+		p.SUBQ(x86_64.RBX, x86_64.RAX)
+		p.CMPQ(int64(8), x86_64.RAX)
+		p.JB(g.lNoMem)
+		p.MOVQ(xPtr(slotReg, int32(slotOff)), x86_64.RAX)
+		p.BSWAPQ(x86_64.RAX)
+		p.MOVQ(x86_64.RAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.ADDQ(int64(8), x86_64.RBX)
+	}
+}
+
+func (g *encGenX64) emitEncodeSwissMap(md *mapDesc, spec swissJITSpec, mapIdx int64) {
+	p := g.p
+	lEmpty := g.newLabel("sem_empty")
+	lSlow := g.newLabel("sem_slow")
+	lDone := g.newLabel("sem_done")
+	lRes := g.newLabel("sem_res")
+
+	p.MOVQ(xPtr(x86_64.R8, 0), x86_64.RAX) // hdr
+	p.TESTQ(x86_64.RAX, x86_64.RAX)
+	p.JZ(lEmpty)
+	p.CMPQ(int64(0), xPtr(x86_64.RAX, 24)) // dirLen
+	p.JNE(lSlow)
+	p.MOVQ(xPtr(x86_64.RAX, 0), x86_64.RCX) // used
+	p.TESTQ(x86_64.RCX, x86_64.RCX)
+	p.JZ(lEmpty)
+	p.MOVQ(xPtr(x86_64.RAX, 16), x86_64.R11) // dirPtr
+	p.TESTQ(x86_64.R11, x86_64.R11)
+	p.JZ(lSlow)
+
+	hdrTags := int64(uint16(md.kTag) | (uint16(md.vTag) << 8))
+	if spec.keyWire > 0 && spec.valWire > 0 {
+		entryWire := spec.keyWire + spec.valWire
+		g.emitMulConst(x86_64.RDX, x86_64.RCX, entryWire)
+		p.ADDQ(int64(6), x86_64.RDX)
+		p.MOVQ(x86_64.R13, x86_64.RAX)
+		p.SUBQ(x86_64.RBX, x86_64.RAX)
+		p.CMPQ(x86_64.RDX, x86_64.RAX)
+		p.JB(g.lNoMem)
+
+		p.MOVW(hdrTags, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.MOVL(x86_64.ECX, x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 2))
+		p.ADDQ(int64(6), x86_64.RBX)
+
+		p.MOVQ(xPtr(x86_64.R11, 0), x86_64.R10) // ctrl
+		p.NOTQ(x86_64.R10)
+		p.MOVQ(uint64(0x8080808080808080), x86_64.RAX)
+		p.ANDQ(x86_64.RAX, x86_64.R10)
+		p.JZ(lDone)
+		p.ADDQ(int64(8), x86_64.R11) // slotsBase
+
+		lLoop := g.newLabel("sem_loop")
+		p.Link(lLoop)
+		p.BSFQ(x86_64.R10, x86_64.RAX)
+		p.SHRQ(3, x86_64.RAX)
+		p.LEAQ(xPtr(x86_64.R10, -1), x86_64.RDX)
+		p.ANDQ(x86_64.RDX, x86_64.R10)
+		g.emitSwissSlotAddr(x86_64.RDX, x86_64.R11, x86_64.RAX, spec.slotStride)
+		if spec.keyWire == 4 {
+			p.MOVL(xPtr(x86_64.RDX, 0), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		} else {
+			p.MOVQ(xPtr(x86_64.RDX, 0), x86_64.RAX)
+			p.BSWAPQ(x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		}
+		if spec.valWire == 4 {
+			p.MOVL(xPtr(x86_64.RDX, int32(spec.valOff)), x86_64.EAX)
+			p.BSWAPL(x86_64.EAX)
+			p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, int32(spec.keyWire)))
+		} else {
+			p.MOVQ(xPtr(x86_64.RDX, int32(spec.valOff)), x86_64.RAX)
+			p.BSWAPQ(x86_64.RAX)
+			p.MOVQ(x86_64.RAX, xSib(x86_64.R12, x86_64.RBX, 1, int32(spec.keyWire)))
+		}
+		p.ADDQ(entryWire, x86_64.RBX)
+		p.TESTQ(x86_64.R10, x86_64.R10)
+		p.JNZ(lLoop)
+		p.JMP(lDone)
+	} else {
+		p.MOVQ(x86_64.R13, x86_64.RAX)
+		p.SUBQ(x86_64.RBX, x86_64.RAX)
+		p.CMPQ(int64(6), x86_64.RAX)
+		p.JB(g.lNoMem)
+
+		p.MOVW(hdrTags, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+		p.MOVL(x86_64.ECX, x86_64.EAX)
+		p.BSWAPL(x86_64.EAX)
+		p.MOVL(x86_64.EAX, xSib(x86_64.R12, x86_64.RBX, 1, 2))
+		p.ADDQ(int64(6), x86_64.RBX)
+
+		p.MOVQ(xPtr(x86_64.R11, 0), x86_64.R10) // ctrl
+		p.NOTQ(x86_64.R10)
+		p.MOVQ(uint64(0x8080808080808080), x86_64.RAX)
+		p.ANDQ(x86_64.RAX, x86_64.R10)
+		p.JZ(lDone)
+		p.ADDQ(int64(8), x86_64.R11) // slotsBase
+
+		lLoop := g.newLabel("sem_loop")
+		p.Link(lLoop)
+		p.BSFQ(x86_64.R10, x86_64.RAX)
+		p.SHRQ(3, x86_64.RAX)
+		p.LEAQ(xPtr(x86_64.R10, -1), x86_64.RDX)
+		p.ANDQ(x86_64.RDX, x86_64.R10)
+		g.emitSwissSlotAddr(x86_64.RDX, x86_64.R11, x86_64.RAX, spec.slotStride)
+		if spec.keyWire == 0 {
+			// Save slotPtr across emitInlineCopy which clobbers RDX.
+			p.MOVQ(x86_64.RDX, xPtr(x86_64.R15, vm.EncOffArg1))
+			g.emitEncodeSwissElem(x86_64.RDX, 0, 0)
+			p.MOVQ(xPtr(x86_64.R15, vm.EncOffArg1), x86_64.RDX)
+		} else {
+			g.emitEncodeSwissElem(x86_64.RDX, 0, spec.keyWire)
+		}
+		g.emitEncodeSwissElem(x86_64.RDX, spec.valOff, spec.valWire)
+		p.TESTQ(x86_64.R10, x86_64.R10)
+		p.JNZ(lLoop)
+		p.JMP(lDone)
+	}
+
+	p.Link(lEmpty)
+	p.MOVQ(x86_64.R13, x86_64.RAX)
+	p.SUBQ(x86_64.RBX, x86_64.RAX)
+	p.CMPQ(int64(6), x86_64.RAX)
+	p.JB(g.lNoMem)
+	p.MOVW(hdrTags, xSib(x86_64.R12, x86_64.RBX, 1, 0))
+	p.MOVL(int64(0), xSib(x86_64.R12, x86_64.RBX, 1, 2))
+	p.ADDQ(int64(6), x86_64.RBX)
+	p.JMP(lDone)
+
+	p.Link(lSlow)
+	p.MOVQ(mapIdx, xPtr(x86_64.R15, vm.EncOffArg0))
+	g.emitVMExit(vm.ExitEncodeMap, lRes)
+	p.Link(lRes)
+	g.emitLoadCtx()
+
+	p.Link(lDone)
 }
 
 // --- AMD64 Leaf-Frame Decoder Codegen ---

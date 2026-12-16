@@ -611,43 +611,52 @@ func (g *encGenA64) emitInstr(in encInstr) {
 		g.a.b(g.lbl[in.to])
 		g.a.bind(lDone)
 	case eMeasureMap:
-		lNonNil := g.a.newLabel()
-		lDone := g.a.newLabel()
-		g.a.ldr(aX1, e64WP, 0)
-		g.a.cbnz(aX1, lNonNil)
-		g.a.addImm(e64POS, e64POS, 6, aX7)
-		g.a.b(lDone)
-		g.a.bind(lNonNil)
-		g.a.movImm(aX1, uint64(in.iv))
-		g.a.str(aX1, e64CTX, vm.EncOffArg0)
-		lRes := g.a.newLabel()
-		g.emitVMExit(vm.ExitMeasureMap, lRes)
-		g.a.bind(lRes)
-		g.emitLoadCtx()
-		g.a.bind(lDone)
-	case eEncodeMap:
-		lNonNil := g.a.newLabel()
-		lDone := g.a.newLabel()
-		g.a.ldr(aX1, e64WP, 0)
-		g.a.cbnz(aX1, lNonNil)
-		g.a.subReg(aX2, e64BLEN, e64POS)
-		g.a.cmpImm(aX2, 6, aX7)
-		g.a.bCond(aLO, g.lNoMem)
 		md := g.ir.maps[in.iv]
-		g.a.addReg(aX2, e64BUF, e64POS)
-		g.a.movImm(aX1, uint64(md.kTag)|(uint64(md.vTag)<<8))
-		g.a.strh(aX1, aX2, 0)
-		g.a.sturw(aXZR, aX2, 2)
-		g.a.addImm(e64POS, e64POS, 6, aX7)
-		g.a.b(lDone)
-		g.a.bind(lNonNil)
-		g.a.movImm(aX1, uint64(in.iv))
-		g.a.str(aX1, e64CTX, vm.EncOffArg0)
-		lRes := g.a.newLabel()
-		g.emitVMExit(vm.ExitEncodeMap, lRes)
-		g.a.bind(lRes)
-		g.emitLoadCtx()
-		g.a.bind(lDone)
+		if spec, ok := swissJITSpecFor(md); ok {
+			g.emitMeasureSwissMap(spec, in.iv)
+		} else {
+			lNonNil := g.a.newLabel()
+			lDone := g.a.newLabel()
+			g.a.ldr(aX1, e64WP, 0)
+			g.a.cbnz(aX1, lNonNil)
+			g.a.addImm(e64POS, e64POS, 6, aX7)
+			g.a.b(lDone)
+			g.a.bind(lNonNil)
+			g.a.movImm(aX1, uint64(in.iv))
+			g.a.str(aX1, e64CTX, vm.EncOffArg0)
+			lRes := g.a.newLabel()
+			g.emitVMExit(vm.ExitMeasureMap, lRes)
+			g.a.bind(lRes)
+			g.emitLoadCtx()
+			g.a.bind(lDone)
+		}
+	case eEncodeMap:
+		md := g.ir.maps[in.iv]
+		if spec, ok := swissJITSpecFor(md); ok {
+			g.emitEncodeSwissMap(md, spec, in.iv)
+		} else {
+			lNonNil := g.a.newLabel()
+			lDone := g.a.newLabel()
+			g.a.ldr(aX1, e64WP, 0)
+			g.a.cbnz(aX1, lNonNil)
+			g.a.subReg(aX2, e64BLEN, e64POS)
+			g.a.cmpImm(aX2, 6, aX7)
+			g.a.bCond(aLO, g.lNoMem)
+			g.a.addReg(aX2, e64BUF, e64POS)
+			g.a.movImm(aX1, uint64(md.kTag)|(uint64(md.vTag)<<8))
+			g.a.strh(aX1, aX2, 0)
+			g.a.sturw(aXZR, aX2, 2)
+			g.a.addImm(e64POS, e64POS, 6, aX7)
+			g.a.b(lDone)
+			g.a.bind(lNonNil)
+			g.a.movImm(aX1, uint64(in.iv))
+			g.a.str(aX1, e64CTX, vm.EncOffArg0)
+			lRes := g.a.newLabel()
+			g.emitVMExit(vm.ExitEncodeMap, lRes)
+			g.a.bind(lRes)
+			g.emitLoadCtx()
+			g.a.bind(lDone)
+		}
 	case eEncodeDefer:
 		g.a.movImm(aX1, uint64(in.iv))
 		g.a.str(aX1, e64CTX, vm.EncOffArg0)
@@ -667,6 +676,273 @@ func (g *encGenA64) emitInstr(in encInstr) {
 		g.a.bind(lRes)
 		g.emitLoadCtx()
 	}
+}
+
+// emitMulConst computes dst = src * mult for mult in {8, 12, 16}. dst must not alias src.
+func (g *encGenA64) emitMulConst(dst, src a64Reg, mult int64) {
+	switch mult {
+	case 8:
+		g.a.lslImm(dst, src, 3)
+	case 12:
+		g.a.lslImm(dst, src, 1)
+		g.a.addReg(dst, dst, src)
+		g.a.lslImm(dst, dst, 2)
+	case 16:
+		g.a.lslImm(dst, src, 4)
+	default:
+		g.a.movImm(dst, uint64(mult))
+		g.a.mulReg(dst, src, dst)
+	}
+}
+
+// emitSwissSlotAddr computes slotReg = baseReg + idxReg * stride for stride in {8, 16, 24, 32}.
+// Clobbers idxReg and aX2.
+func (g *encGenA64) emitSwissSlotAddr(slotReg, baseReg, idxReg a64Reg, stride int64) {
+	switch stride {
+	case 8:
+		g.a.lslImm(idxReg, idxReg, 3)
+	case 16:
+		g.a.lslImm(idxReg, idxReg, 4)
+	case 24:
+		g.a.lslImm(aX2, idxReg, 1)
+		g.a.addReg(idxReg, idxReg, aX2)
+		g.a.lslImm(idxReg, idxReg, 3)
+	case 32:
+		g.a.lslImm(idxReg, idxReg, 5)
+	}
+	g.a.addReg(slotReg, baseReg, idxReg)
+}
+
+func (g *encGenA64) emitMeasureSwissMap(spec swissJITSpec, mapIdx int64) {
+	lEmpty := g.a.newLabel()
+	lSlow := g.a.newLabel()
+	lDone := g.a.newLabel()
+
+	g.a.ldr(aX1, e64WP, 0) // hdr
+	g.a.cbz(aX1, lEmpty)
+	g.a.ldr(aX2, aX1, 24) // dirLen
+	g.a.cbnz(aX2, lSlow)
+	g.a.ldr(aX2, aX1, 0) // used
+	g.a.cbz(aX2, lEmpty)
+
+	if spec.keyWire > 0 && spec.valWire > 0 {
+		// Fixed-size K & V: size += 6 + used * (keyWire + valWire). Zero loop.
+		g.emitMulConst(aX3, aX2, spec.keyWire+spec.valWire)
+		g.a.addImm(aX3, aX3, 6, aX7)
+		g.a.addReg(e64POS, e64POS, aX3)
+		g.a.b(lDone)
+	} else {
+		g.a.ldr(aX9, aX1, 16) // dirPtr
+		g.a.cbz(aX9, lSlow)
+		kFixed := spec.keyWire
+		if kFixed == 0 {
+			kFixed = 4
+		}
+		vFixed := spec.valWire
+		if vFixed == 0 {
+			vFixed = 4
+		}
+		g.emitMulConst(aX3, aX2, kFixed+vFixed)
+		g.a.addImm(aX3, aX3, 6, aX7)
+		g.a.addReg(e64POS, e64POS, aX3)
+
+		g.a.ldr(aX3, aX9, 0) // ctrl
+		g.a.movImm(aX8, 0x8080808080808080)
+		g.a.bicReg(aX8, aX8, aX3) // mask = (^ctrl) & 0x8080808080808080
+		g.a.cbz(aX8, lDone)
+		g.a.addImm(aX9, aX9, 8, aX7) // slotsBase = dirPtr + 8
+
+		lLoop := g.a.newLabel()
+		g.a.bind(lLoop)
+		g.a.rbit(aX1, aX8)
+		g.a.clz(aX1, aX1)
+		g.a.lsrImm(aX1, aX1, 3) // idx = ctz(mask) >> 3
+		g.a.subImm(aX2, aX8, 1, aX7)
+		g.a.andReg(aX8, aX8, aX2) // mask &= mask - 1
+		g.emitSwissSlotAddr(aX10, aX9, aX1, spec.slotStride)
+		if spec.keyWire == 0 {
+			g.a.ldr(aX3, aX10, 8) // len(key)
+			g.a.addReg(e64POS, e64POS, aX3)
+		}
+		if spec.valWire == 0 {
+			g.a.ldr(aX3, aX10, uint32(spec.valOff+8)) // len(val)
+			g.a.addReg(e64POS, e64POS, aX3)
+		}
+		g.a.cbnz(aX8, lLoop)
+		g.a.b(lDone)
+	}
+
+	g.a.bind(lEmpty)
+	g.a.addImm(e64POS, e64POS, 6, aX7)
+	g.a.b(lDone)
+
+	g.a.bind(lSlow)
+	g.a.movImm(aX1, uint64(mapIdx))
+	g.a.str(aX1, e64CTX, vm.EncOffArg0)
+	lRes := g.a.newLabel()
+	g.emitVMExit(vm.ExitMeasureMap, lRes)
+	g.a.bind(lRes)
+	g.emitLoadCtx()
+
+	g.a.bind(lDone)
+}
+
+func (g *encGenA64) emitEncodeSwissElem(slotReg a64Reg, slotOff, wire int64) {
+	switch wire {
+	case 0: // string
+		g.a.ldr(aX2, slotReg, uint32(slotOff))   // src ptr
+		g.a.ldr(aX3, slotReg, uint32(slotOff+8)) // len
+		g.a.addImm(aX5, aX3, 4, aX7)             // need = len + 4
+		g.a.subReg(aX6, e64BLEN, e64POS)         // rem
+		g.a.cmpReg(aX6, aX5)
+		g.a.bCond(aLO, g.lNoMem)
+		g.a.addReg(aX1, e64BUF, e64POS) // dst
+		g.a.rev32(aX5, aX3)
+		g.a.sturw(aX5, aX1, 0)
+		g.a.addImm(aX1, aX1, 4, aX7)
+		g.a.addImm(e64POS, e64POS, 4, aX7)
+		g.a.addReg(e64POS, e64POS, aX3)
+		g.emitInlineCopy(aX1, aX2, aX3)
+	case 4: // i32 / enum
+		g.a.subReg(aX6, e64BLEN, e64POS)
+		g.a.cmpImm(aX6, 4, aX7)
+		g.a.bCond(aLO, g.lNoMem)
+		g.a.addReg(aX1, e64BUF, e64POS)
+		g.a.ldrw(aX3, slotReg, uint32(slotOff))
+		g.a.rev32(aX3, aX3)
+		g.a.sturw(aX3, aX1, 0)
+		g.a.addImm(e64POS, e64POS, 4, aX7)
+	case 8: // i64 / float64
+		g.a.subReg(aX6, e64BLEN, e64POS)
+		g.a.cmpImm(aX6, 8, aX7)
+		g.a.bCond(aLO, g.lNoMem)
+		g.a.addReg(aX1, e64BUF, e64POS)
+		g.a.ldr(aX3, slotReg, uint32(slotOff))
+		g.a.rev64(aX3, aX3)
+		g.a.stur(aX3, aX1, 0)
+		g.a.addImm(e64POS, e64POS, 8, aX7)
+	}
+}
+
+func (g *encGenA64) emitEncodeSwissMap(md *mapDesc, spec swissJITSpec, mapIdx int64) {
+	lEmpty := g.a.newLabel()
+	lSlow := g.a.newLabel()
+	lDone := g.a.newLabel()
+
+	g.a.ldr(aX1, e64WP, 0) // hdr
+	g.a.cbz(aX1, lEmpty)
+	g.a.ldr(aX2, aX1, 24) // dirLen
+	g.a.cbnz(aX2, lSlow)
+	g.a.ldr(aX2, aX1, 0) // used
+	g.a.cbz(aX2, lEmpty)
+	g.a.ldr(aX9, aX1, 16) // dirPtr
+	g.a.cbz(aX9, lSlow)
+
+	hdrTags := uint64(md.kTag) | (uint64(md.vTag) << 8)
+	if spec.keyWire > 0 && spec.valWire > 0 {
+		// Fixed-size K & V: single bounds check for 6 + used*(keyWire+valWire).
+		entryWire := spec.keyWire + spec.valWire
+		g.emitMulConst(aX3, aX2, entryWire)
+		g.a.addImm(aX3, aX3, 6, aX7)
+		g.a.subReg(aX4, e64BLEN, e64POS)
+		g.a.cmpReg(aX4, aX3)
+		g.a.bCond(aLO, g.lNoMem)
+
+		g.a.addReg(aX4, e64BUF, e64POS)
+		g.a.movImm(aX3, hdrTags)
+		g.a.strh(aX3, aX4, 0)
+		g.a.rev32(aX3, aX2)
+		g.a.sturw(aX3, aX4, 2)
+		g.a.addImm(e64POS, e64POS, 6, aX7)
+
+		g.a.ldr(aX3, aX9, 0) // ctrl
+		g.a.movImm(aX8, 0x8080808080808080)
+		g.a.bicReg(aX8, aX8, aX3)
+		g.a.cbz(aX8, lDone)
+		g.a.addImm(aX9, aX9, 8, aX7) // slotsBase
+
+		lLoop := g.a.newLabel()
+		g.a.bind(lLoop)
+		g.a.rbit(aX1, aX8)
+		g.a.clz(aX1, aX1)
+		g.a.lsrImm(aX1, aX1, 3)
+		g.a.subImm(aX2, aX8, 1, aX7)
+		g.a.andReg(aX8, aX8, aX2)
+		g.emitSwissSlotAddr(aX10, aX9, aX1, spec.slotStride)
+		g.a.addReg(aX4, e64BUF, e64POS)
+		if spec.keyWire == 4 {
+			g.a.ldrw(aX3, aX10, 0)
+			g.a.rev32(aX3, aX3)
+			g.a.sturw(aX3, aX4, 0)
+		} else {
+			g.a.ldr(aX3, aX10, 0)
+			g.a.rev64(aX3, aX3)
+			g.a.stur(aX3, aX4, 0)
+		}
+		if spec.valWire == 4 {
+			g.a.ldrw(aX3, aX10, uint32(spec.valOff))
+			g.a.rev32(aX3, aX3)
+			g.a.sturw(aX3, aX4, int32(spec.keyWire))
+		} else {
+			g.a.ldr(aX3, aX10, uint32(spec.valOff))
+			g.a.rev64(aX3, aX3)
+			g.a.stur(aX3, aX4, int32(spec.keyWire))
+		}
+		g.a.addImm(e64POS, e64POS, entryWire, aX7)
+		g.a.cbnz(aX8, lLoop)
+		g.a.b(lDone)
+	} else {
+		g.a.subReg(aX4, e64BLEN, e64POS)
+		g.a.cmpImm(aX4, 6, aX7)
+		g.a.bCond(aLO, g.lNoMem)
+
+		g.a.addReg(aX4, e64BUF, e64POS)
+		g.a.movImm(aX3, hdrTags)
+		g.a.strh(aX3, aX4, 0)
+		g.a.rev32(aX3, aX2)
+		g.a.sturw(aX3, aX4, 2)
+		g.a.addImm(e64POS, e64POS, 6, aX7)
+
+		g.a.ldr(aX3, aX9, 0) // ctrl
+		g.a.movImm(aX8, 0x8080808080808080)
+		g.a.bicReg(aX8, aX8, aX3)
+		g.a.cbz(aX8, lDone)
+		g.a.addImm(aX9, aX9, 8, aX7) // slotsBase
+
+		lLoop := g.a.newLabel()
+		g.a.bind(lLoop)
+		g.a.rbit(aX1, aX8)
+		g.a.clz(aX1, aX1)
+		g.a.lsrImm(aX1, aX1, 3)
+		g.a.subImm(aX2, aX8, 1, aX7)
+		g.a.andReg(aX8, aX8, aX2)
+		g.emitSwissSlotAddr(aX10, aX9, aX1, spec.slotStride)
+		g.emitEncodeSwissElem(aX10, 0, spec.keyWire)
+		g.emitEncodeSwissElem(aX10, spec.valOff, spec.valWire)
+		g.a.cbnz(aX8, lLoop)
+		g.a.b(lDone)
+	}
+
+	g.a.bind(lEmpty)
+	g.a.subReg(aX2, e64BLEN, e64POS)
+	g.a.cmpImm(aX2, 6, aX7)
+	g.a.bCond(aLO, g.lNoMem)
+	g.a.addReg(aX2, e64BUF, e64POS)
+	g.a.movImm(aX1, hdrTags)
+	g.a.strh(aX1, aX2, 0)
+	g.a.sturw(aXZR, aX2, 2)
+	g.a.addImm(e64POS, e64POS, 6, aX7)
+	g.a.b(lDone)
+
+	g.a.bind(lSlow)
+	g.a.movImm(aX1, uint64(mapIdx))
+	g.a.str(aX1, e64CTX, vm.EncOffArg0)
+	lRes := g.a.newLabel()
+	g.emitVMExit(vm.ExitEncodeMap, lRes)
+	g.a.bind(lRes)
+	g.emitLoadCtx()
+
+	g.a.bind(lDone)
 }
 
 // --- ARM64 Leaf-Frame Decoder Codegen ---

@@ -34,7 +34,74 @@ import (
 // header mirrors (small single-group maps and multi-table directory maps).
 // If any probe fails (e.g. GOEXPERIMENT=mapsplitgroup or future Go layout
 // change), it stays false and encoding falls back to standard Go `for range`.
-var swissMapFastReady bool
+var (
+	swissMapFastReady bool
+	swissMapJITReady  bool
+)
+
+// swissJITSpec describes the verified single-group SwissMap slot layout and
+// Thrift wire encoding sizes for inline JIT measure/encode (dirLen == 0).
+type swissJITSpec struct {
+	slotStride int64 // bytes per swissSlot[K, V] (8, 16, 24, or 32)
+	valOff     int64 // byte offset of elem within swissSlot[K, V]
+	keyWire    int64 // 0 = string, 4 = i32/enum, 8 = i64
+	valWire    int64 // 0 = string, 4 = i32/enum, 8 = i64/f64
+}
+
+func swissJITSpecFor(md *mapDesc) (swissJITSpec, bool) {
+	if !swissMapJITReady || md == nil {
+		return swissJITSpec{}, false
+	}
+	kW := int64(8)
+	if md.kIsEnum {
+		kW = 4
+	}
+	vW := int64(8)
+	if md.vIsEnum {
+		vW = 4
+	}
+	switch md.fast {
+	case mapFastStrStr:
+		return swissJITSpec{slotStride: 32, valOff: 16, keyWire: 0, valWire: 0}, true
+	case mapFastI64I64:
+		return swissJITSpec{slotStride: 16, valOff: 8, keyWire: kW, valWire: vW}, true
+	case mapFastStrI64:
+		return swissJITSpec{slotStride: 24, valOff: 16, keyWire: 0, valWire: vW}, true
+	case mapFastI64Str:
+		return swissJITSpec{slotStride: 24, valOff: 8, keyWire: kW, valWire: 0}, true
+	case mapFastI32I32:
+		return swissJITSpec{slotStride: 8, valOff: 4, keyWire: 4, valWire: 4}, true
+	case mapFastI64F64:
+		return swissJITSpec{slotStride: 16, valOff: 8, keyWire: kW, valWire: 8}, true
+	case mapFastStrF64:
+		return swissJITSpec{slotStride: 24, valOff: 16, keyWire: 0, valWire: 8}, true
+	case mapFastStrI32:
+		return swissJITSpec{slotStride: 24, valOff: 16, keyWire: 0, valWire: 4}, true
+	case mapFastI64I32:
+		return swissJITSpec{slotStride: 16, valOff: 8, keyWire: kW, valWire: 4}, true
+	default:
+		return swissJITSpec{}, false
+	}
+}
+
+func swissVerifyJITSlot[K comparable, V comparable](m map[K]V, wantStride, wantValOff uintptr) bool {
+	if unsafe.Offsetof(swissGroup[K, V]{}.ctrls) != 0 ||
+		unsafe.Offsetof(swissGroup[K, V]{}.slots) != 8 ||
+		unsafe.Sizeof(swissSlot[K, V]{}) != wantStride ||
+		unsafe.Offsetof(swissSlot[K, V]{}.key) != 0 ||
+		unsafe.Offsetof(swissSlot[K, V]{}.elem) != wantValOff {
+		return false
+	}
+	raw := *(*unsafe.Pointer)(unsafe.Pointer(&m))
+	if raw == nil {
+		return false
+	}
+	hdr := (*swissMap)(raw)
+	if hdr.dirLen != 0 || hdr.dirPtr == nil {
+		return false
+	}
+	return swissVerifyMap(m)
+}
 
 const (
 	swissCtrlEmpty   = 0x80
@@ -257,6 +324,44 @@ func init() {
 	}
 
 	swissMapFastReady = true
+
+	// 5. Verify exact header offsets and single-group (dirLen == 0) slot layouts
+	//    for all 9 inline-JIT map types (including tombstone deletions).
+	if unsafe.Offsetof(swissMap{}.used) != 0 ||
+		unsafe.Offsetof(swissMap{}.dirPtr) != 16 ||
+		unsafe.Offsetof(swissMap{}.dirLen) != 24 {
+		return
+	}
+	mSS := map[string]string{"a": "1", "b": "2", "c": "3"}
+	delete(mSS, "b")
+	mII := map[int64]int64{1: 10, 2: 20, 3: 30}
+	delete(mII, 2)
+	mSI64 := map[string]int64{"a": 1, "b": 2, "c": 3}
+	delete(mSI64, "b")
+	mI64S := map[int64]string{1: "a", 2: "b", 3: "c"}
+	delete(mI64S, 2)
+	mI32I32 := map[int32]int32{1: 10, 2: 20, 3: 30}
+	delete(mI32I32, 2)
+	mI64F64 := map[int64]float64{1: 1.5, 2: 2.5, 3: 3.5}
+	delete(mI64F64, 2)
+	mSF64 := map[string]float64{"a": 1.5, "b": 2.5, "c": 3.5}
+	delete(mSF64, "b")
+	mSI32 := map[string]int32{"a": 1, "b": 2, "c": 3}
+	delete(mSI32, "b")
+	mI64I32 := map[int64]int32{1: 10, 2: 20, 3: 30}
+	delete(mI64I32, 2)
+
+	if swissVerifyJITSlot(mSS, 32, 16) &&
+		swissVerifyJITSlot(mII, 16, 8) &&
+		swissVerifyJITSlot(mSI64, 24, 16) &&
+		swissVerifyJITSlot(mI64S, 24, 8) &&
+		swissVerifyJITSlot(mI32I32, 8, 4) &&
+		swissVerifyJITSlot(mI64F64, 16, 8) &&
+		swissVerifyJITSlot(mSF64, 24, 16) &&
+		swissVerifyJITSlot(mSI32, 24, 16) &&
+		swissVerifyJITSlot(mI64I32, 16, 8) {
+		swissMapJITReady = true
+	}
 }
 
 func swissMeasureStrStr(rawMap unsafe.Pointer) int {
