@@ -264,11 +264,14 @@ const (
 )
 
 type noscanSlab struct {
-	buf      []byte
-	pos      int
-	strBuf   []string
-	strPos   int
-	reusable bool
+	buf         []byte
+	pos         int
+	strBuf      []string
+	strPos      int
+	reusable    bool
+	mapSeed     uint64
+	ssBundles   []swissMapBundleStrStr
+	ssBundlePos int
 }
 
 func (s *noscanSlab) allocStrSlot() unsafe.Pointer {
@@ -1612,6 +1615,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		if cnt > (len(buf)-pos)>>3 {
 			return nil, pos, fmt.Errorf("frugal: declared map size %d exceeds remaining buffer %d", cnt, len(buf)-pos)
 		}
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok, err := swissDecodeStrStrSmall(buf, pos, cnt, slab, stash, md.rtKey); ok || err != nil {
+				return raw, p2, err
+			}
+		}
 		m := reuseOrMakeMap[string, string](stash, md.rtKey, cnt)
 		if cnt > 0 {
 			bufLen := len(buf)
@@ -1686,6 +1694,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 	// Fast monomorphic SwissMap-native paths!
 	switch md.fast {
 	case mapFastStrI64:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok, err := swissDecodeStrI64Small(buf, pos, cnt, md.vIsEnum, slab, stash, md.rtKey); ok || err != nil {
+				return raw, p2, err
+			}
+		}
 		m := reuseOrMakeMap[string, int64](stash, md.rtKey, cnt)
 		if md.vIsEnum {
 			for i := 0; i < cnt; i++ {
@@ -1714,6 +1727,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
 	case mapFastStrI32:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok, err := swissDecodeStrI32Small(buf, pos, cnt, slab, stash, md.rtKey); ok || err != nil {
+				return raw, p2, err
+			}
+		}
 		m := reuseOrMakeMap[string, int32](stash, md.rtKey, cnt)
 		for i := 0; i < cnt; i++ {
 			k, p2, err := readStr(buf, pos, slab)
@@ -1742,6 +1760,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
 	case mapFastStrF64:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok, err := swissDecodeStrF64Small(buf, pos, cnt, slab, stash, md.rtKey); ok || err != nil {
+				return raw, p2, err
+			}
+		}
 		m := reuseOrMakeMap[string, float64](stash, md.rtKey, cnt)
 		for i := 0; i < cnt; i++ {
 			k, p2, err := readStr(buf, pos, slab)
@@ -1771,6 +1794,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
 	case mapFastI64Str:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok, err := swissDecodeI64StrSmall(buf, pos, cnt, md.kIsEnum, slab, stash, md.rtKey); ok || err != nil {
+				return raw, p2, err
+			}
+		}
 		m := reuseOrMakeMap[int64, string](stash, md.rtKey, cnt)
 		if md.kIsEnum {
 			for i := 0; i < cnt; i++ {
@@ -1801,6 +1829,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
 	case mapFastI64I64:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok := swissDecodeI64I64Small(buf, pos, cnt, md.kIsEnum, md.vIsEnum, slab, stash, md.rtKey); ok {
+				return raw, p2, nil
+			}
+		}
 		m := reuseOrMakeMap[int64, int64](stash, md.rtKey, cnt)
 		switch {
 		case !md.kIsEnum && !md.vIsEnum:
@@ -1834,6 +1867,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
 	case mapFastI64I32:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok := swissDecodeI64I32Small(buf, pos, cnt, md.kIsEnum, slab, stash, md.rtKey); ok {
+				return raw, p2, nil
+			}
+		}
 		m := reuseOrMakeMap[int64, int32](stash, md.rtKey, cnt)
 		if md.kIsEnum {
 			for i := 0; i < cnt; i++ {
@@ -1885,6 +1923,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
 	case mapFastI32I32:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok := swissDecodeI32I32Small(buf, pos, cnt, slab, stash, md.rtKey); ok {
+				return raw, p2, nil
+			}
+		}
 		m := reuseOrMakeMap[int32, int32](stash, md.rtKey, cnt)
 		for i := 0; i < cnt; i++ {
 			k := int32(binary.BigEndian.Uint32(buf[pos:]))
@@ -2166,6 +2209,11 @@ func decodeMap(md *mapDesc, buf []byte, pos int, slab *noscanSlab, cur *decCtxBu
 		}
 		return *(*unsafe.Pointer)(unsafe.Pointer(&m)), pos, nil
 	case mapFastI64F64:
+		if swissMapDecFastReady && cnt > 0 && cnt <= 8 {
+			if raw, p2, ok := swissDecodeI64F64Small(buf, pos, cnt, md.kIsEnum, slab, stash, md.rtKey); ok {
+				return raw, p2, nil
+			}
+		}
 		m := reuseOrMakeMap[int64, float64](stash, md.rtKey, cnt)
 		if md.kIsEnum {
 			for i := 0; i < cnt; i++ {

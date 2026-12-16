@@ -1,0 +1,417 @@
+//go:build (arm64 || amd64) && go1.24 && !race
+
+/*
+ * Copyright 2026 CloudWeGo Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package codec
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"reflect"
+	"runtime"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/cloudwego/frugal/internal/defs"
+)
+
+type swissDecEnum int64
+
+type swissDecAllMaps struct {
+	SS     map[string]string       `frugal:"1,default,map<string:string>"`
+	SI64   map[string]int64        `frugal:"2,default,map<string:i64>"`
+	I64I64 map[int64]int64         `frugal:"3,default,map<i64:i64>"`
+	I64S   map[int64]string        `frugal:"4,default,map<i64:string>"`
+	SI32   map[string]int32        `frugal:"5,default,map<string:i32>"`
+	I32I32 map[int32]int32         `frugal:"6,default,map<i32:i32>"`
+	I64I32 map[int64]int32         `frugal:"7,default,map<i64:i32>"`
+	SF64   map[string]float64      `frugal:"8,default,map<string:double>"`
+	I64F64 map[int64]float64       `frugal:"9,default,map<i64:double>"`
+	SEnum  map[string]swissDecEnum `frugal:"10,default,map<string:swissDecEnum>"`
+	EnumS  map[swissDecEnum]string `frugal:"11,default,map<swissDecEnum:string>"`
+	EnumE  map[swissDecEnum]swissDecEnum `frugal:"12,default,map<swissDecEnum:swissDecEnum>"`
+}
+
+func makeSwissDecAllMaps(n int) *swissDecAllMaps {
+	m := &swissDecAllMaps{
+		SS:     make(map[string]string, n),
+		SI64:   make(map[string]int64, n),
+		I64I64: make(map[int64]int64, n),
+		I64S:   make(map[int64]string, n),
+		SI32:   make(map[string]int32, n),
+		I32I32: make(map[int32]int32, n),
+		I64I32: make(map[int64]int32, n),
+		SF64:   make(map[string]float64, n),
+		I64F64: make(map[int64]float64, n),
+		SEnum:  make(map[string]swissDecEnum, n),
+		EnumS:  make(map[swissDecEnum]string, n),
+		EnumE:  make(map[swissDecEnum]swissDecEnum, n),
+	}
+	for i := 0; i < n; i++ {
+		ks := fmt.Sprintf("key_%d", i)
+		vs := fmt.Sprintf("val_%d", i)
+		m.SS[ks] = vs
+		m.SI64[ks] = int64(i*100 - 50)
+		m.I64I64[int64(i*7-13)] = int64(i * 1000)
+		m.I64S[int64(i*11-3)] = vs
+		m.SI32[ks] = int32(i*3 - 10)
+		m.I32I32[int32(i*5-7)] = int32(i * 9)
+		m.I64I32[int64(i*13+1)] = int32(i - 4)
+		m.SF64[ks] = float64(i) + 0.25
+		m.I64F64[int64(i*17)] = float64(i) * -1.5
+		m.SEnum[ks] = swissDecEnum(i + 1)
+		m.EnumS[swissDecEnum(i+1)] = vs
+		m.EnumE[swissDecEnum(i+1)] = swissDecEnum(i + 100)
+	}
+	return m
+}
+
+func TestSwissMapDecFastReady(t *testing.T) {
+	if !swissMapDecFastReady {
+		t.Fatalf("expected swissMapDecFastReady == true on arm64/amd64 Go 1.24+ non-race")
+	}
+}
+
+func TestSwissMapDecParityAndReuse(t *testing.T) {
+	sizes := []int{0, 1, 2, 7, 8, 9, 20}
+	reusable := NewReusableDecoder()
+	var reuseDst swissDecAllMaps
+
+	for _, n := range sizes {
+		src := makeSwissDecAllMaps(n)
+		sz := EncodedSize(src)
+		buf := make([]byte, sz)
+		wn, err := EncodeObject(buf, nil, src)
+		if err != nil {
+			t.Fatalf("EncodeObject(n=%d): %v", n, err)
+		}
+		buf = buf[:wn]
+
+		// 1. Fresh DecodeObject (SwissMap fast path).
+		var fastDst swissDecAllMaps
+		rn, err := DecodeObject(buf, &fastDst)
+		if err != nil {
+			t.Fatalf("DecodeObject fast (n=%d): %v", n, err)
+		}
+		if rn != len(buf) {
+			t.Fatalf("DecodeObject fast (n=%d): read %d != %d", n, rn, len(buf))
+		}
+		if !reflect.DeepEqual(src, &fastDst) {
+			t.Fatalf("DecodeObject fast (n=%d) mismatch:\ngot  %+v\nwant %+v", n, &fastDst, src)
+		}
+
+		// 2. Compare against fallback path (swissMapDecFastReady = false).
+		swissMapDecFastReady = false
+		var refDst swissDecAllMaps
+		rn2, err := DecodeObject(buf, &refDst)
+		swissMapDecFastReady = true
+		if err != nil {
+			t.Fatalf("DecodeObject fallback (n=%d): %v", n, err)
+		}
+		if rn2 != rn || !reflect.DeepEqual(&fastDst, &refDst) {
+			t.Fatalf("fast vs fallback mismatch (n=%d)", n)
+		}
+
+		// 3. ReusableDecoder across varying sizes (exercises fresh, single-group reuse, and multi-table fallback).
+		for iter := 0; iter < 3; iter++ {
+			rn3, err := reusable.DecodeObject(buf, &reuseDst)
+			if err != nil {
+				t.Fatalf("ReusableDecoder (n=%d, iter=%d): %v", n, iter, err)
+			}
+			if rn3 != len(buf) {
+				t.Fatalf("ReusableDecoder (n=%d, iter=%d): read %d != %d", n, iter, rn3, len(buf))
+			}
+			if !reflect.DeepEqual(src, &reuseDst) {
+				t.Fatalf("ReusableDecoder (n=%d, iter=%d) mismatch", n, iter)
+			}
+		}
+	}
+
+	// Transition back from 20 -> 5 -> 1 -> 8 on ReusableDecoder.
+	for _, n := range []int{5, 1, 8} {
+		src := makeSwissDecAllMaps(n)
+		buf := make([]byte, EncodedSize(src))
+		wn, err := EncodeObject(buf, nil, src)
+		if err != nil {
+			t.Fatalf("EncodeObject(n=%d): %v", n, err)
+		}
+		if _, err := reusable.DecodeObject(buf[:wn], &reuseDst); err != nil {
+			t.Fatalf("ReusableDecoder transition (n=%d): %v", n, err)
+		}
+		if !reflect.DeepEqual(src, &reuseDst) {
+			t.Fatalf("ReusableDecoder transition (n=%d) mismatch", n)
+		}
+	}
+	reusable.Reset()
+}
+
+func appendThriftStr(b []byte, s string) []byte {
+	b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
+	return append(b, s...)
+}
+
+func TestSwissMapDecDuplicateKeys(t *testing.T) {
+	// Manually build Thrift Binary payload for swissDecAllMaps with duplicate keys in:
+	// field 1: map<string:string> (6 wire entries -> 3 unique keys)
+	// field 3: map<i64:i64> (8 wire entries -> 2 unique keys)
+	// field 6: map<i32:i32> (5 wire entries -> 1 unique key)
+	// field 8: map<string:double> (4 wire entries -> 2 unique keys)
+	var buf []byte
+
+	// Field 1: SS (6 entries)
+	buf = append(buf, byte(defs.T_map), 0, 1, byte(defs.T_string), byte(defs.T_string))
+	buf = binary.BigEndian.AppendUint32(buf, 6)
+	ssPairs := [][2]string{
+		{"dup", "v1"},
+		{"keep", "only"},
+		{"dup", "v2"},
+		{"other", "a"},
+		{"dup", "v3_final"},
+		{"other", "b_final"},
+	}
+	for _, p := range ssPairs {
+		buf = appendThriftStr(buf, p[0])
+		buf = appendThriftStr(buf, p[1])
+	}
+
+	// Field 3: I64I64 (8 entries -> 2 unique)
+	buf = append(buf, byte(defs.T_map), 0, 3, byte(defs.T_i64), byte(defs.T_i64))
+	buf = binary.BigEndian.AppendUint32(buf, 8)
+	for i := int64(0); i < 8; i++ {
+		k := i % 2
+		buf = binary.BigEndian.AppendUint64(buf, uint64(k))
+		buf = binary.BigEndian.AppendUint64(buf, uint64(i*10))
+	}
+
+	// Field 6: I32I32 (5 entries -> 1 unique)
+	buf = append(buf, byte(defs.T_map), 0, 6, byte(defs.T_i32), byte(defs.T_i32))
+	buf = binary.BigEndian.AppendUint32(buf, 5)
+	for i := int32(1); i <= 5; i++ {
+		buf = binary.BigEndian.AppendUint32(buf, 42)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(i*100))
+	}
+
+	// Field 8: SF64 (4 entries -> 2 unique)
+	buf = append(buf, byte(defs.T_map), 0, 8, byte(defs.T_string), byte(defs.T_double))
+	buf = binary.BigEndian.AppendUint32(buf, 4)
+	sfPairs := []struct {
+		k string
+		v float64
+	}{
+		{"pi", 3.0},
+		{"e", 2.0},
+		{"pi", 3.14159},
+		{"e", 2.71828},
+	}
+	for _, p := range sfPairs {
+		buf = appendThriftStr(buf, p.k)
+		buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(p.v))
+	}
+
+	// Stop byte
+	buf = append(buf, 0)
+
+	var fastDst, refDst, reuseDst swissDecAllMaps
+	if _, err := DecodeObject(buf, &fastDst); err != nil {
+		t.Fatalf("DecodeObject fast dup: %v", err)
+	}
+	swissMapDecFastReady = false
+	_, err := DecodeObject(buf, &refDst)
+	swissMapDecFastReady = true
+	if err != nil {
+		t.Fatalf("DecodeObject ref dup: %v", err)
+	}
+
+	if !reflect.DeepEqual(&fastDst, &refDst) {
+		t.Fatalf("dup keys mismatch:\ngot  %+v\nwant %+v", &fastDst, &refDst)
+	}
+	if len(fastDst.SS) != 3 || fastDst.SS["dup"] != "v3_final" || fastDst.SS["other"] != "b_final" || fastDst.SS["keep"] != "only" {
+		t.Fatalf("unexpected SS: %+v", fastDst.SS)
+	}
+	if len(fastDst.I64I64) != 2 || fastDst.I64I64[0] != 60 || fastDst.I64I64[1] != 70 {
+		t.Fatalf("unexpected I64I64: %+v", fastDst.I64I64)
+	}
+	if len(fastDst.I32I32) != 1 || fastDst.I32I32[42] != 500 {
+		t.Fatalf("unexpected I32I32: %+v", fastDst.I32I32)
+	}
+	if len(fastDst.SF64) != 2 || fastDst.SF64["pi"] != 3.14159 || fastDst.SF64["e"] != 2.71828 {
+		t.Fatalf("unexpected SF64: %+v", fastDst.SF64)
+	}
+
+	// Also verify under ReusableDecoder (2 iterations so 2nd uses in-place reuse).
+	dec := NewReusableDecoder()
+	for iter := 0; iter < 2; iter++ {
+		if _, err := dec.DecodeObject(buf, &reuseDst); err != nil {
+			t.Fatalf("ReusableDecoder dup iter %d: %v", iter, err)
+		}
+		if !reflect.DeepEqual(&reuseDst, &refDst) {
+			t.Fatalf("ReusableDecoder dup iter %d mismatch", iter)
+		}
+	}
+}
+
+func TestSwissMapDecPostDecodeMapOps(t *testing.T) {
+	src := makeSwissDecAllMaps(8)
+	buf := make([]byte, EncodedSize(src))
+	wn, err := EncodeObject(buf, nil, src)
+	if err != nil {
+		t.Fatalf("EncodeObject: %v", err)
+	}
+	buf = buf[:wn]
+
+	var dst swissDecAllMaps
+	if _, err := DecodeObject(buf, &dst); err != nil {
+		t.Fatalf("DecodeObject: %v", err)
+	}
+
+	// Lookup, range, delete, grow 8 -> 32, clear on map[string]string.
+	if len(dst.SS) != 8 {
+		t.Fatalf("expected len 8, got %d", len(dst.SS))
+	}
+	seen := 0
+	for k, v := range dst.SS {
+		if dst.SS[k] != v {
+			t.Fatalf("range/lookup mismatch for %q", k)
+		}
+		seen++
+	}
+	if seen != 8 {
+		t.Fatalf("range visited %d != 8", seen)
+	}
+	delete(dst.SS, "key_3")
+	if len(dst.SS) != 7 {
+		t.Fatalf("after delete expected len 7, got %d", len(dst.SS))
+	}
+	if _, ok := dst.SS["key_3"]; ok {
+		t.Fatalf("deleted key still present")
+	}
+	for i := 8; i < 33; i++ {
+		dst.SS["key_"+strconv.Itoa(i)] = "val_" + strconv.Itoa(i)
+	}
+	if len(dst.SS) != 32 {
+		t.Fatalf("after grow expected len 32, got %d", len(dst.SS))
+	}
+	for i := 0; i < 33; i++ {
+		if i == 3 {
+			continue
+		}
+		k := "key_" + strconv.Itoa(i)
+		want := "val_" + strconv.Itoa(i)
+		if got := dst.SS[k]; got != want {
+			t.Fatalf("after grow dst.SS[%q] = %q, want %q", k, got, want)
+		}
+	}
+	clear(dst.SS)
+	if len(dst.SS) != 0 {
+		t.Fatalf("after clear expected len 0, got %d", len(dst.SS))
+	}
+	dst.SS["after_clear"] = "ok"
+	if len(dst.SS) != 1 || dst.SS["after_clear"] != "ok" {
+		t.Fatalf("insert after clear failed: %+v", dst.SS)
+	}
+
+	// Same grow 8 -> 32 & clear on map[int64]int64.
+	delete(dst.I64I64, int64(2*7-13))
+	for i := int64(100); i < 125; i++ {
+		dst.I64I64[i] = i * 3
+	}
+	if len(dst.I64I64) != 32 || dst.I64I64[124] != 372 {
+		t.Fatalf("I64I64 grow failed: len=%d", len(dst.I64I64))
+	}
+	clear(dst.I64I64)
+	if len(dst.I64I64) != 0 {
+		t.Fatalf("I64I64 clear failed")
+	}
+}
+
+func TestSwissMapDecTruncatedErrorParity(t *testing.T) {
+	src := makeSwissDecAllMaps(5)
+	buf := make([]byte, EncodedSize(src))
+	wn, err := EncodeObject(buf, nil, src)
+	if err != nil {
+		t.Fatalf("EncodeObject: %v", err)
+	}
+	buf = buf[:wn]
+
+	// Test various truncation cut points across the encoded payload.
+	for cut := 1; cut < len(buf); cut += 7 {
+		var fastDst, refDst swissDecAllMaps
+		_, fastErr := DecodeObject(buf[:cut], &fastDst)
+		swissMapDecFastReady = false
+		_, refErr := DecodeObject(buf[:cut], &refDst)
+		swissMapDecFastReady = true
+		if (fastErr == nil) != (refErr == nil) {
+			t.Fatalf("cut=%d: fastErr=%v refErr=%v", cut, fastErr, refErr)
+		}
+	}
+}
+
+func TestSwissMapDecGCStress(t *testing.T) {
+	src := makeSwissDecAllMaps(6)
+	buf := make([]byte, EncodedSize(src))
+	wn, err := EncodeObject(buf, nil, src)
+	if err != nil {
+		t.Fatalf("EncodeObject: %v", err)
+	}
+	buf = buf[:wn]
+
+	var stop atomic.Bool
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for !stop.Load() {
+			runtime.GC()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			dec := NewReusableDecoder()
+			var reuseDst swissDecAllMaps
+			for i := 0; i < 200; i++ {
+				var dst swissDecAllMaps
+				if _, err := DecodeObject(buf, &dst); err != nil {
+					t.Errorf("g=%d i=%d DecodeObject: %v", id, i, err)
+					return
+				}
+				if dst.SS["key_5"] != "val_5" || dst.I64I64[int64(5*7-13)] != 5000 {
+					t.Errorf("g=%d i=%d corrupted fresh decode", id, i)
+					return
+				}
+				if _, err := dec.DecodeObject(buf, &reuseDst); err != nil {
+					t.Errorf("g=%d i=%d ReusableDecoder: %v", id, i, err)
+					return
+				}
+				if reuseDst.SS["key_5"] != "val_5" || reuseDst.I64I64[int64(5*7-13)] != 5000 {
+					t.Errorf("g=%d i=%d corrupted reuse decode", id, i)
+					return
+				}
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	stop.Store(true)
+	gcWG.Wait()
+}
