@@ -1120,20 +1120,29 @@ func (g *decGenA64) emitCheckWriteCap(retryLbl int) {
 	g.a.bind(lOk)
 }
 
-// emitCheckWriteCapIfNotFresh skips WriteCap check when d64OBJ has ObjFreshBit set.
+// emitCheckWriteCapIfNotFresh skips WriteCap check when d64OBJ has ObjFreshBit set
+// or when the target pointer slot [d64WP+0] is nil (direct store needs 0 WriteCap).
 func (g *decGenA64) emitCheckWriteCapIfNotFresh(retryLbl int) {
 	lFresh := g.a.newLabel()
 	g.a.tbnz(d64OBJ, 31, lFresh)
+	g.a.ldr(aX10, d64WP, 0)
+	g.a.cbz(aX10, lFresh)
 	g.emitCheckWriteCap(retryLbl)
 	g.a.bind(lFresh)
 }
 
-// emitStoreOrAppendPtr writes ptrReg directly to [d64WP+0] if d64OBJ has ObjFreshBit set,
-// otherwise appends PtrWrite(srcFlag, srcOffReg). Clobbers aX10..aX12.
+// emitStoreOrAppendPtr writes ptrReg directly to [d64WP+0] if d64OBJ has ObjFreshBit set
+// or if [d64WP+0] is nil (safe under Go's hybrid write barrier since deletion of nil is a
+// no-op and all JIT target bases are rooted on runDecode's stack). Otherwise appends
+// PtrWrite(srcFlag, srcOffReg). Clobbers aX10..aX12.
 func (g *decGenA64) emitStoreOrAppendPtr(ptrReg a64Reg, srcFlag uint32, srcOffReg a64Reg) {
+	lDirect := g.a.newLabel()
 	lSlow := g.a.newLabel()
 	lDone := g.a.newLabel()
-	g.a.tbz(d64OBJ, 31, lSlow)
+	g.a.tbnz(d64OBJ, 31, lDirect)
+	g.a.ldr(aX10, d64WP, 0)
+	g.a.cbnz(aX10, lSlow)
+	g.a.bind(lDirect)
 	g.a.str(ptrReg, d64WP, 0)
 	g.a.b(lDone)
 	g.a.bind(lSlow)
@@ -1369,8 +1378,12 @@ func (g *decGenA64) emitInstr(in decInstr) {
 				g.a.str(aX1, d64WP, 16)
 			}
 			g.a.mov(d64IC, aX3)
+			lDirectNC := g.a.newLabel()
 			lSlowNC := g.a.newLabel()
-			g.a.tbz(d64OBJ, 31, lSlowNC)
+			g.a.tbnz(d64OBJ, 31, lDirectNC)
+			g.a.ldr(aX10, d64WP, 0)
+			g.a.cbnz(aX10, lSlowNC)
+			g.a.bind(lDirectNC)
 			g.a.addReg(aX4, d64BUF, aX2)
 			g.a.str(aX4, d64WP, 0)
 			g.a.b(lDone)
@@ -1421,8 +1434,12 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.addReg(aX10, d64SLAB, aX8) // dst = SlabPtr + slabOff
 			g.a.mov(d64IC, aX3)           // advance IC past string body
 			g.emitInlineCopy(aX10, aX9, aX1)
+			lDirectStr := g.a.newLabel()
 			lSlowStr := g.a.newLabel()
-			g.a.tbz(d64OBJ, 31, lSlowStr)
+			g.a.tbnz(d64OBJ, 31, lDirectStr)
+			g.a.ldr(aX10, d64WP, 0)
+			g.a.cbnz(aX10, lSlowStr)
+			g.a.bind(lDirectStr)
 			g.a.addReg(aX4, d64SLAB, aX8)
 			g.a.str(aX4, d64WP, 0)
 			g.a.b(lDone)
@@ -1516,9 +1533,13 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.str(aX1, aX7, 8)
 		g.a.mov(aX8, d64SPOS) // saved slabOff
 		g.a.mov(d64SPOS, aX6) // advance SlabPos
+		lDirectSP := g.a.newLabel()
 		lSlowSP := g.a.newLabel()
 		lCopySP := g.a.newLabel()
-		g.a.tbz(d64OBJ, 31, lSlowSP)
+		g.a.tbnz(d64OBJ, 31, lDirectSP)
+		g.a.ldr(aX10, d64WP, 0)
+		g.a.cbnz(aX10, lSlowSP)
+		g.a.bind(lDirectSP)
 		g.a.addReg(aX10, d64SLAB, aX8) // dst = SlabPtr + slabOff
 		g.a.str(aX10, aX7, 0)          // slot.data = dst
 		g.a.str(aX7, d64WP, 0)         // *WP = slot
@@ -1542,8 +1563,12 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		g.a.addReg(aX7, aX7, aX5)
 		g.a.str(aXZR, aX7, 8)
 		g.a.addImm(d64IC, d64IC, 4, aX8)
+		lDirectSPZ := g.a.newLabel()
 		lSlowSPZ := g.a.newLabel()
-		g.a.tbz(d64OBJ, 31, lSlowSPZ)
+		g.a.tbnz(d64OBJ, 31, lDirectSPZ)
+		g.a.ldr(aX10, d64WP, 0)
+		g.a.cbnz(aX10, lSlowSPZ)
+		g.a.bind(lDirectSPZ)
 		g.a.str(aXZR, aX7, 0)
 		g.a.str(aX7, d64WP, 0)
 		g.a.b(lDone)
@@ -1657,8 +1682,12 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.subImm(aX1, aX1, 1, aX7)
 			g.a.cbnz(aX1, lLoop)
 		}
+		lDirectPL := g.a.newLabel()
 		lSlowPL := g.a.newLabel()
-		g.a.tbz(d64OBJ, 31, lSlowPL)
+		g.a.tbnz(d64OBJ, 31, lDirectPL)
+		g.a.ldr(aX10, d64WP, 0)
+		g.a.cbnz(aX10, lSlowPL)
+		g.a.bind(lDirectPL)
 		g.a.addReg(aX4, d64SLAB, aX8)
 		g.a.str(aX4, d64WP, 0)
 		g.a.b(lDone)
@@ -1713,7 +1742,7 @@ func (g *decGenA64) emitInstr(in decInstr) {
 		if dd := g.ir.derefTypes[in.iv]; dd.inArena {
 			lSlow := g.a.newLabel()
 			lDone := g.a.newLabel()
-			// Fast path: *dst == nil && ArenaPtr != 0 && slot unused && WriteLen < WriteCap
+			// Fast path: *dst == nil && ArenaPtr != 0 && slot unused
 			g.a.ldr(aX1, d64WP, 0)
 			g.a.cbnz(aX1, lSlow)
 			g.a.ldr(aX2, d64CTX, vm.DecOffArenaPtr)
@@ -1722,18 +1751,11 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.movImm(aX4, uint64(1)<<dd.arenaSlot)
 			g.a.andReg(aX5, aX3, aX4)
 			g.a.cbnz(aX5, lSlow)
-			lWCapOk := g.a.newLabel()
-			g.a.tbnz(d64OBJ, 31, lWCapOk)
-			g.a.ldr(aX5, d64CTX, vm.DecOffWriteLen)
-			g.a.ldr(aX6, d64CTX, vm.DecOffWriteCap)
-			g.a.cmpReg(aX5, aX6)
-			g.a.bCond(aHS, lSlow)
-			g.a.bind(lWCapOk)
 			g.a.orrReg(aX3, aX3, aX4)
 			g.a.str(aX3, d64CTX, vm.DecOffArenaUsed)
 			g.a.movImm(aX5, uint64(dd.arenaOff))
 			g.a.addReg(aX6, aX2, aX5)
-			g.emitStoreOrAppendPtr(aX6, vm.SrcArena, aX5)
+			g.a.str(aX6, d64WP, 0) // *dst == nil verified above; arenaBase rooted on runDecode stack.
 			g.a.mov(d64WP, aX6)
 			g.a.lslImm(aX5, aX5, 32)
 			g.a.movImm(aX6, uint64(vm.ObjArena))
@@ -1799,6 +1821,8 @@ func (g *decGenA64) emitInstr(in decInstr) {
 			g.a.bCond(aHI, lSlow)
 			lWCapOk := g.a.newLabel()
 			g.a.tbnz(d64OBJ, 31, lWCapOk)
+			g.a.ldr(aX2, d64WP, 0)
+			g.a.cbz(aX2, lWCapOk)
 			g.a.ldr(aX2, d64CTX, vm.DecOffWriteLen)
 			g.a.ldr(aX3, d64CTX, vm.DecOffWriteCap)
 			g.a.cmpReg(aX2, aX3)

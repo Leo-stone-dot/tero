@@ -867,6 +867,12 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 	pc := prog.entryPC
 	for {
 		exit := vm.Enter(pc, unsafe.Pointer(ctx))
+		// Keep all direct-store target bases rooted on runDecode's stack across vm.Enter
+		// so Go's hybrid write barrier is satisfied when JIT writes directly to nil slots.
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(slab)
+		runtime.KeepAlive(arenaBase)
+		runtime.KeepAlive(root)
 		// Invariant I5: ALWAYS commit pending PtrWrites against the current slabBase/strBuf first!
 		if ctx.WriteLen != 0 {
 			commitPtrWrites(ctx, objs, slab, slabBase, bufBase, arenaBase)

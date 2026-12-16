@@ -1289,23 +1289,33 @@ func (g *decGenX64) emitCheckWriteCap(retryLbl *x86_64.Label) {
 	p.Link(lOk)
 }
 
+// emitCheckWriteCapIfNotFresh skips WriteCap check when R9 has ObjFreshBit set
+// or when the target pointer slot [R8+0] is nil (direct store needs 0 WriteCap).
 func (g *decGenX64) emitCheckWriteCapIfNotFresh(retryLbl *x86_64.Label) {
 	p := g.p
 	lFresh := g.newLabel("wcfresh")
 	p.TESTL(x86_64.R9d, x86_64.R9d)
 	p.JS(lFresh)
+	p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+	p.JE(lFresh)
 	g.emitCheckWriteCap(retryLbl)
 	p.Link(lFresh)
 }
 
-// emitStoreOrAppendPtr writes ptrReg directly to [R8+0] if R9 has ObjFreshBit set,
-// otherwise appends PtrWrite(srcFlag, srcOffReg). Clobbers RAX, RDX.
+// emitStoreOrAppendPtr writes ptrReg directly to [R8+0] if R9 has ObjFreshBit set
+// or if [R8+0] is nil (safe under Go's hybrid write barrier since deletion of nil is a
+// no-op and all JIT target bases are rooted on runDecode's stack). Otherwise appends
+// PtrWrite(srcFlag, srcOffReg). Clobbers RAX, RDX.
 func (g *decGenX64) emitStoreOrAppendPtr(ptrReg x86_64.Register64, srcFlag uint32, srcOffReg x86_64.Register32) {
 	p := g.p
+	lDirect := g.newLabel("pwdir")
 	lSlow := g.newLabel("pwslow")
 	lDone := g.newLabel("pwdone")
 	p.TESTL(x86_64.R9d, x86_64.R9d)
-	p.JNS(lSlow)
+	p.JS(lDirect)
+	p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+	p.JNE(lSlow)
+	p.Link(lDirect)
 	p.MOVQ(ptrReg, xPtr(x86_64.R8, 0))
 	p.JMP(lDone)
 	p.Link(lSlow)
@@ -1669,10 +1679,14 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.MOVQ(x86_64.RCX, xPtr(x86_64.RAX, 8))
 		p.MOVQ(xPtr(x86_64.R15, vm.DecOffSlabPtr), x86_64.RDI)
 		p.ADDQ(x86_64.RSI, x86_64.RDI) // RDI = dst = SlabPtr + slabOff
+		lDirectSP := g.newLabel("dspdir")
 		lSlowSP := g.newLabel("dspslow")
 		lCopySP := g.newLabel("dspcpy")
 		p.TESTL(x86_64.R9d, x86_64.R9d)
-		p.JNS(lSlowSP)
+		p.JS(lDirectSP)
+		p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+		p.JNE(lSlowSP)
+		p.Link(lDirectSP)
 		p.MOVQ(x86_64.RDI, xPtr(x86_64.RAX, 0))
 		p.MOVQ(x86_64.RAX, xPtr(x86_64.R8, 0))
 		p.JMP(lCopySP)
@@ -1693,9 +1707,13 @@ func (g *decGenX64) emitInstr(in decInstr) {
 		p.ADDQ(x86_64.R11, x86_64.RDI)
 		p.MOVQ(int64(0), xPtr(x86_64.RDI, 8))
 		p.ADDQ(int64(4), x86_64.RBX)
+		lDirectSPZ := g.newLabel("dspzdir")
 		lSlowSPZ := g.newLabel("dspzslow")
 		p.TESTL(x86_64.R9d, x86_64.R9d)
-		p.JNS(lSlowSPZ)
+		p.JS(lDirectSPZ)
+		p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+		p.JNE(lSlowSPZ)
+		p.Link(lDirectSPZ)
 		p.MOVQ(int64(0), xPtr(x86_64.RDI, 0))
 		p.MOVQ(x86_64.RDI, xPtr(x86_64.R8, 0))
 		p.JMP(lDone)
@@ -1874,17 +1892,10 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			p.MOVQ(uint64(1)<<dd.arenaSlot, x86_64.RCX)
 			p.TESTQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArenaUsed))
 			p.JNZ(lSlow)
-			lWCapOk := g.newLabel("dawcok")
-			p.TESTL(x86_64.R9d, x86_64.R9d)
-			p.JS(lWCapOk)
-			p.MOVQ(xPtr(x86_64.R15, vm.DecOffWriteLen), x86_64.RAX)
-			p.CMPQ(xPtr(x86_64.R15, vm.DecOffWriteCap), x86_64.RAX)
-			p.JAE(lSlow)
-			p.Link(lWCapOk)
 			p.ORQ(x86_64.RCX, xPtr(x86_64.R15, vm.DecOffArenaUsed))
 			p.MOVL(int64(dd.arenaOff), x86_64.EDI)
 			p.LEAQ(xSib(x86_64.RSI, x86_64.RDI, 1, 0), x86_64.RSI)
-			g.emitStoreOrAppendPtr(x86_64.RSI, vm.SrcArena, x86_64.EDI)
+			p.MOVQ(x86_64.RSI, xPtr(x86_64.R8, 0)) // *dst == nil verified above; arenaBase rooted on runDecode stack.
 			p.MOVQ(x86_64.RSI, x86_64.R8)
 			p.MOVQ(x86_64.RDI, x86_64.R9)
 			p.SHLQ(32, x86_64.R9)
@@ -1950,6 +1961,8 @@ func (g *decGenX64) emitInstr(in decInstr) {
 			lWCapOk := g.newLabel("aswcok")
 			p.TESTL(x86_64.R9d, x86_64.R9d)
 			p.JS(lWCapOk)
+			p.CMPQ(int64(0), xPtr(x86_64.R8, 0))
+			p.JE(lWCapOk)
 			p.MOVQ(xPtr(x86_64.R15, vm.DecOffWriteLen), x86_64.RAX)
 			p.CMPQ(xPtr(x86_64.R15, vm.DecOffWriteCap), x86_64.RAX)
 			p.JAE(lSlow)
