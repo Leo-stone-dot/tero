@@ -415,3 +415,341 @@ func TestSwissMapDecGCStress(t *testing.T) {
 	stop.Store(true)
 	gcWG.Wait()
 }
+
+type swissDecSubVal struct {
+	ID    int64   `frugal:"1,default,i64"`
+	Name  string  `frugal:"2,default,string"`
+	Score float64 `frugal:"3,default,double"`
+}
+
+type swissDecPtrAndSliceMaps struct {
+	StrPtr       map[string]*swissDecSubVal       `frugal:"1,optional,map<string:swissDecSubVal>"`
+	I64Ptr       map[int64]*swissDecSubVal        `frugal:"2,optional,map<i64:swissDecSubVal>"`
+	EnumPtr      map[swissDecEnum]*swissDecSubVal `frugal:"3,optional,map<swissDecEnum:swissDecSubVal>"`
+	StrListStr   map[string][]string              `frugal:"4,optional,map<string:list<string>>"`
+	StrListPtr   map[string][]*swissDecSubVal     `frugal:"5,optional,map<string:list<swissDecSubVal>>"`
+	I64ListPtr   map[int64][]*swissDecSubVal      `frugal:"6,optional,map<i64:list<swissDecSubVal>>"`
+	EnumListPtr  map[swissDecEnum][]*swissDecSubVal `frugal:"7,optional,map<swissDecEnum:list<swissDecSubVal>>"`
+	NestedStrMap map[string]map[string]string     `frugal:"8,optional,map<string:map<string:string>>"`
+}
+
+func makeSwissDecPtrAndSliceMaps(n int) *swissDecPtrAndSliceMaps {
+	m := &swissDecPtrAndSliceMaps{
+		StrPtr:       make(map[string]*swissDecSubVal, n),
+		I64Ptr:       make(map[int64]*swissDecSubVal, n),
+		EnumPtr:      make(map[swissDecEnum]*swissDecSubVal, n),
+		StrListStr:   make(map[string][]string, n),
+		StrListPtr:   make(map[string][]*swissDecSubVal, n),
+		I64ListPtr:   make(map[int64][]*swissDecSubVal, n),
+		EnumListPtr:  make(map[swissDecEnum][]*swissDecSubVal, n),
+		NestedStrMap: make(map[string]map[string]string, n),
+	}
+	for i := 0; i < n; i++ {
+		ks := fmt.Sprintf("pk_%d", i)
+		m.StrPtr[ks] = &swissDecSubVal{ID: int64(i + 1), Name: fmt.Sprintf("sp_%d", i), Score: float64(i) + 0.5}
+		m.I64Ptr[int64(100+i)] = &swissDecSubVal{ID: int64(200 + i), Name: fmt.Sprintf("ip_%d", i), Score: float64(i) * 1.25}
+		m.EnumPtr[swissDecEnum(i+1)] = &swissDecSubVal{ID: int64(300 + i), Name: fmt.Sprintf("ep_%d", i), Score: 0.75}
+		m.StrListStr[ks] = []string{"a", fmt.Sprintf("b_%d", i), fmt.Sprintf("c_%d", i)}
+		m.StrListPtr[ks] = []*swissDecSubVal{
+			{ID: int64(i*2 + 1), Name: "slpA", Score: 1.0},
+			{ID: int64(i*2 + 2), Name: "slpB", Score: 2.0},
+		}
+		m.I64ListPtr[int64(500+i)] = []*swissDecSubVal{
+			{ID: int64(i*3 + 1), Name: "ilpA", Score: 3.0},
+			{ID: int64(i*3 + 2), Name: "ilpB", Score: 4.0},
+		}
+		m.EnumListPtr[swissDecEnum(10+i)] = []*swissDecSubVal{
+			{ID: int64(i*4 + 1), Name: "elpA", Score: 5.0},
+		}
+		m.NestedStrMap[ks] = map[string]string{"x": "1", "y": fmt.Sprintf("%d", i)}
+	}
+	return m
+}
+
+func TestSwissMapDecPtrAndSliceParityAndReuse(t *testing.T) {
+	sizes := []int{0, 1, 2, 7, 8, 9, 14}
+	reusable := NewReusableDecoder()
+	var reuseDst swissDecPtrAndSliceMaps
+
+	for _, n := range sizes {
+		src := makeSwissDecPtrAndSliceMaps(n)
+		buf := make([]byte, EncodedSize(src))
+		wn, err := EncodeObject(buf, nil, src)
+		if err != nil {
+			t.Fatalf("EncodeObject(n=%d): %v", n, err)
+		}
+		buf = buf[:wn]
+
+		// 1. Fresh DecodeObject (SwissMap fast path + ptrBuf/strBuf slab).
+		var fastDst swissDecPtrAndSliceMaps
+		rn, err := DecodeObject(buf, &fastDst)
+		if err != nil {
+			t.Fatalf("DecodeObject fast (n=%d): %v", n, err)
+		}
+		if rn != len(buf) || !reflect.DeepEqual(src, &fastDst) {
+			t.Fatalf("DecodeObject fast (n=%d) mismatch:\ngot  %+v\nwant %+v", n, &fastDst, src)
+		}
+
+		// 2. ReusableDecoder across varying sizes.
+		for iter := 0; iter < 3; iter++ {
+			rn3, err := reusable.DecodeObject(buf, &reuseDst)
+			if err != nil {
+				t.Fatalf("ReusableDecoder (n=%d, iter=%d): %v", n, iter, err)
+			}
+			if rn3 != len(buf) || !reflect.DeepEqual(src, &reuseDst) {
+				t.Fatalf("ReusableDecoder (n=%d, iter=%d) mismatch", n, iter)
+			}
+		}
+	}
+
+	// Transition back from 14 -> 5 -> 1 -> 8 on ReusableDecoder.
+	for _, n := range []int{5, 1, 8} {
+		src := makeSwissDecPtrAndSliceMaps(n)
+		buf := make([]byte, EncodedSize(src))
+		wn, err := EncodeObject(buf, nil, src)
+		if err != nil {
+			t.Fatalf("EncodeObject(n=%d): %v", n, err)
+		}
+		if _, err := reusable.DecodeObject(buf[:wn], &reuseDst); err != nil {
+			t.Fatalf("ReusableDecoder transition (n=%d): %v", n, err)
+		}
+		if !reflect.DeepEqual(src, &reuseDst) {
+			t.Fatalf("ReusableDecoder transition (n=%d) mismatch", n)
+		}
+	}
+	reusable.Reset()
+}
+
+func appendSwissSubVal(b []byte, id int64, name string, score float64) []byte {
+	b = append(b, byte(defs.T_i64), 0, 1)
+	b = binary.BigEndian.AppendUint64(b, uint64(id))
+	b = append(b, byte(defs.T_string), 0, 2)
+	b = appendThriftStr(b, name)
+	b = append(b, byte(defs.T_double), 0, 3)
+	b = binary.BigEndian.AppendUint64(b, math.Float64bits(score))
+	return append(b, 0)
+}
+
+func TestSwissMapDecPtrAndSliceDuplicateKeys(t *testing.T) {
+	var buf []byte
+
+	// Field 1: map<string:*struct> (4 wire entries -> 2 unique keys)
+	buf = append(buf, byte(defs.T_map), 0, 1, byte(defs.T_string), byte(defs.T_struct))
+	buf = binary.BigEndian.AppendUint32(buf, 4)
+	buf = appendThriftStr(buf, "dup")
+	buf = appendSwissSubVal(buf, 1, "old", 1.0)
+	buf = appendThriftStr(buf, "keep")
+	buf = appendSwissSubVal(buf, 2, "kept", 2.0)
+	buf = appendThriftStr(buf, "dup")
+	buf = appendSwissSubVal(buf, 3, "new", 3.0)
+	buf = appendThriftStr(buf, "dup")
+	buf = appendSwissSubVal(buf, 4, "final", 4.0)
+
+	// Field 2: map<i64:*struct> (3 wire entries -> 2 unique keys)
+	buf = append(buf, byte(defs.T_map), 0, 2, byte(defs.T_i64), byte(defs.T_struct))
+	buf = binary.BigEndian.AppendUint32(buf, 3)
+	buf = binary.BigEndian.AppendUint64(buf, 77)
+	buf = appendSwissSubVal(buf, 10, "v1", 1.5)
+	buf = binary.BigEndian.AppendUint64(buf, 88)
+	buf = appendSwissSubVal(buf, 20, "v2", 2.5)
+	buf = binary.BigEndian.AppendUint64(buf, 77)
+	buf = appendSwissSubVal(buf, 30, "v3", 3.5)
+
+	// Field 4: map<string:list<string>> (3 wire entries -> 2 unique keys)
+	buf = append(buf, byte(defs.T_map), 0, 4, byte(defs.T_string), byte(defs.T_list))
+	buf = binary.BigEndian.AppendUint32(buf, 3)
+	buf = appendThriftStr(buf, "k")
+	buf = append(buf, byte(defs.T_string))
+	buf = binary.BigEndian.AppendUint32(buf, 1)
+	buf = appendThriftStr(buf, "old")
+	buf = appendThriftStr(buf, "other")
+	buf = append(buf, byte(defs.T_string))
+	buf = binary.BigEndian.AppendUint32(buf, 2)
+	buf = appendThriftStr(buf, "x")
+	buf = appendThriftStr(buf, "y")
+	buf = appendThriftStr(buf, "k")
+	buf = append(buf, byte(defs.T_string))
+	buf = binary.BigEndian.AppendUint32(buf, 2)
+	buf = appendThriftStr(buf, "new1")
+	buf = appendThriftStr(buf, "new2")
+
+	// Field 5: map<string:list<*struct>> (3 wire entries -> 2 unique keys)
+	buf = append(buf, byte(defs.T_map), 0, 5, byte(defs.T_string), byte(defs.T_list))
+	buf = binary.BigEndian.AppendUint32(buf, 3)
+	buf = appendThriftStr(buf, "s")
+	buf = append(buf, byte(defs.T_struct))
+	buf = binary.BigEndian.AppendUint32(buf, 1)
+	buf = appendSwissSubVal(buf, 1, "stale", 0)
+	buf = appendThriftStr(buf, "t")
+	buf = append(buf, byte(defs.T_struct))
+	buf = binary.BigEndian.AppendUint32(buf, 1)
+	buf = appendSwissSubVal(buf, 2, "ok", 0)
+	buf = appendThriftStr(buf, "s")
+	buf = append(buf, byte(defs.T_struct))
+	buf = binary.BigEndian.AppendUint32(buf, 1)
+	buf = appendSwissSubVal(buf, 3, "fresh", 0)
+
+	// Field 6: map<i64:list<*struct>> (3 wire entries -> 1 unique key)
+	buf = append(buf, byte(defs.T_map), 0, 6, byte(defs.T_i64), byte(defs.T_list))
+	buf = binary.BigEndian.AppendUint32(buf, 3)
+	for i := int64(1); i <= 3; i++ {
+		buf = binary.BigEndian.AppendUint64(buf, 99)
+		buf = append(buf, byte(defs.T_struct))
+		buf = binary.BigEndian.AppendUint32(buf, 1)
+		buf = appendSwissSubVal(buf, i, fmt.Sprintf("i_%d", i), float64(i))
+	}
+
+	buf = append(buf, 0)
+
+	var dst swissDecPtrAndSliceMaps
+	if _, err := DecodeObject(buf, &dst); err != nil {
+		t.Fatalf("DecodeObject dup ptr/slice maps: %v", err)
+	}
+	if len(dst.StrPtr) != 2 || dst.StrPtr["dup"].ID != 4 || dst.StrPtr["dup"].Name != "final" || dst.StrPtr["keep"].ID != 2 {
+		t.Fatalf("unexpected StrPtr: %+v", dst.StrPtr)
+	}
+	if len(dst.I64Ptr) != 2 || dst.I64Ptr[77].ID != 30 || dst.I64Ptr[88].ID != 20 {
+		t.Fatalf("unexpected I64Ptr: %+v", dst.I64Ptr)
+	}
+	if len(dst.StrListStr) != 2 || !reflect.DeepEqual(dst.StrListStr["k"], []string{"new1", "new2"}) {
+		t.Fatalf("unexpected StrListStr: %+v", dst.StrListStr)
+	}
+	if len(dst.StrListPtr) != 2 || len(dst.StrListPtr["s"]) != 1 || dst.StrListPtr["s"][0].ID != 3 {
+		t.Fatalf("unexpected StrListPtr: %+v", dst.StrListPtr)
+	}
+	if len(dst.I64ListPtr) != 1 || len(dst.I64ListPtr[99]) != 1 || dst.I64ListPtr[99][0].ID != 3 {
+		t.Fatalf("unexpected I64ListPtr: %+v", dst.I64ListPtr)
+	}
+}
+
+func TestSwissMapDecPtrAndSlicePostOpsAndAppendSafety(t *testing.T) {
+	src := makeSwissDecPtrAndSliceMaps(8)
+	buf := make([]byte, EncodedSize(src))
+	wn, err := EncodeObject(buf, nil, src)
+	if err != nil {
+		t.Fatalf("EncodeObject: %v", err)
+	}
+	buf = buf[:wn]
+
+	var dst swissDecPtrAndSliceMaps
+	if _, err := DecodeObject(buf, &dst); err != nil {
+		t.Fatalf("DecodeObject: %v", err)
+	}
+
+	// Verify 3-index slab slice cap prevents append aliasing between sibling slices.
+	origSiblingStr := append([]string(nil), dst.StrListStr["pk_1"]...)
+	origSiblingPtr := dst.StrListPtr["pk_1"][0]
+	dst.StrListStr["pk_0"] = append(dst.StrListStr["pk_0"], "appended_str")
+	dst.StrListPtr["pk_0"] = append(dst.StrListPtr["pk_0"], &swissDecSubVal{ID: 999, Name: "appended"})
+	if !reflect.DeepEqual(dst.StrListStr["pk_1"], origSiblingStr) {
+		t.Fatalf("append on StrListStr[pk_0] corrupted sibling StrListStr[pk_1]")
+	}
+	if dst.StrListPtr["pk_1"][0] != origSiblingPtr {
+		t.Fatalf("append on StrListPtr[pk_0] corrupted sibling StrListPtr[pk_1]")
+	}
+
+	// Verify delete, grow past 8 -> 24, range, and clear on all 5 new map types.
+	delete(dst.StrPtr, "pk_2")
+	for i := 8; i < 25; i++ {
+		dst.StrPtr[fmt.Sprintf("pk_%d", i)] = &swissDecSubVal{ID: int64(i)}
+	}
+	if len(dst.StrPtr) != 24 || dst.StrPtr["pk_24"].ID != 24 {
+		t.Fatalf("StrPtr grow failed: len=%d", len(dst.StrPtr))
+	}
+	clear(dst.StrPtr)
+	if len(dst.StrPtr) != 0 {
+		t.Fatalf("StrPtr clear failed")
+	}
+
+	delete(dst.I64Ptr, 102)
+	for i := int64(200); i < 217; i++ {
+		dst.I64Ptr[i] = &swissDecSubVal{ID: i}
+	}
+	if len(dst.I64Ptr) != 24 || dst.I64Ptr[216].ID != 216 {
+		t.Fatalf("I64Ptr grow failed: len=%d", len(dst.I64Ptr))
+	}
+	clear(dst.I64Ptr)
+	if len(dst.I64Ptr) != 0 {
+		t.Fatalf("I64Ptr clear failed")
+	}
+
+	delete(dst.StrListStr, "pk_3")
+	for i := 8; i < 25; i++ {
+		dst.StrListStr[fmt.Sprintf("pk_%d", i)] = []string{"g"}
+	}
+	if len(dst.StrListStr) != 24 {
+		t.Fatalf("StrListStr grow failed: len=%d", len(dst.StrListStr))
+	}
+	clear(dst.StrListStr)
+
+	delete(dst.StrListPtr, "pk_4")
+	for i := 8; i < 25; i++ {
+		dst.StrListPtr[fmt.Sprintf("pk_%d", i)] = []*swissDecSubVal{{ID: int64(i)}}
+	}
+	if len(dst.StrListPtr) != 24 || dst.StrListPtr["pk_24"][0].ID != 24 {
+		t.Fatalf("StrListPtr grow failed: len=%d", len(dst.StrListPtr))
+	}
+	clear(dst.StrListPtr)
+
+	delete(dst.I64ListPtr, 505)
+	for i := int64(600); i < 617; i++ {
+		dst.I64ListPtr[i] = []*swissDecSubVal{{ID: i}}
+	}
+	if len(dst.I64ListPtr) != 24 || dst.I64ListPtr[616][0].ID != 216+400 {
+		t.Fatalf("I64ListPtr grow failed: len=%d", len(dst.I64ListPtr))
+	}
+	clear(dst.I64ListPtr)
+}
+
+func TestSwissMapDecPtrAndSliceGCStress(t *testing.T) {
+	src := makeSwissDecPtrAndSliceMaps(6)
+	buf := make([]byte, EncodedSize(src))
+	wn, err := EncodeObject(buf, nil, src)
+	if err != nil {
+		t.Fatalf("EncodeObject: %v", err)
+	}
+	buf = buf[:wn]
+
+	var stop atomic.Bool
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for !stop.Load() {
+			runtime.GC()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			dec := NewReusableDecoder()
+			var reuseDst swissDecPtrAndSliceMaps
+			for i := 0; i < 150; i++ {
+				var dst swissDecPtrAndSliceMaps
+				if _, err := DecodeObject(buf, &dst); err != nil {
+					t.Errorf("g=%d i=%d DecodeObject: %v", id, i, err)
+					return
+				}
+				if dst.StrPtr["pk_5"].ID != 6 || dst.I64Ptr[105].ID != 205 || len(dst.I64ListPtr[505]) != 2 || dst.NestedStrMap["pk_5"]["y"] != "5" {
+					t.Errorf("g=%d i=%d corrupted fresh decode", id, i)
+					return
+				}
+				if _, err := dec.DecodeObject(buf, &reuseDst); err != nil {
+					t.Errorf("g=%d i=%d ReusableDecoder: %v", id, i, err)
+					return
+				}
+				if reuseDst.StrPtr["pk_5"].ID != 6 || reuseDst.I64Ptr[105].ID != 205 || len(reuseDst.I64ListPtr[505]) != 2 {
+					t.Errorf("g=%d i=%d corrupted reuse decode", id, i)
+					return
+				}
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	stop.Store(true)
+	gcWG.Wait()
+}

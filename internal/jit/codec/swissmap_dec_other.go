@@ -18,11 +18,20 @@
 
 package codec
 
-import "unsafe"
+import (
+	"reflect"
+	"unsafe"
+)
 
 const swissMapDecFastReady = false
 
-type swissMapBundleStrStr struct{}
+type swissBundleSlab struct{}
+
+func (b *swissBundleSlab) reset() {}
+
+func swissVerifyMapDesc(_ reflect.Type, _ mapFastKind) bool {
+	return false
+}
 
 func swissDecodeStrStrSmall(_ []byte, pos, _ int, _ *noscanSlab, _ *reuseStash, _ uintptr) (unsafe.Pointer, int, bool, error) {
 	return nil, pos, false, nil
@@ -58,4 +67,24 @@ func swissDecodeStrF64Small(_ []byte, pos, _ int, _ *noscanSlab, _ *reuseStash, 
 
 func swissDecodeI64F64Small(_ []byte, pos, _ int, _ bool, _ *noscanSlab, _ *reuseStash, _ uintptr) (unsafe.Pointer, int, bool) {
 	return nil, pos, false
+}
+
+func swissDecodeStrPtrSmall(_ *mapDesc, _ []byte, pos, _ int, _ *noscanSlab, _ *decCtxBuf, _ int, _ *reuseStash) (unsafe.Pointer, int, bool, error) {
+	return nil, pos, false, nil
+}
+
+func swissDecodeI64PtrSmall(_ *mapDesc, _ []byte, pos, _ int, _ *noscanSlab, _ *decCtxBuf, _ int, _ *reuseStash) (unsafe.Pointer, int, bool, error) {
+	return nil, pos, false, nil
+}
+
+func swissDecodeStrListStrSmall(_ []byte, pos, _ int, _ *noscanSlab, _ *reuseStash, _ uintptr) (unsafe.Pointer, int, bool, error) {
+	return nil, pos, false, nil
+}
+
+func swissDecodeStrListPtrSmall(_ *mapDesc, _ []byte, pos, _ int, _ *noscanSlab, _ *decCtxBuf, _ int, _ *reuseStash) (unsafe.Pointer, int, bool, error) {
+	return nil, pos, false, nil
+}
+
+func swissDecodeI64ListPtrSmall(_ *mapDesc, _ []byte, pos, _ int, _ *noscanSlab, _ *decCtxBuf, _ int, _ *reuseStash) (unsafe.Pointer, int, bool, error) {
+	return nil, pos, false, nil
 }

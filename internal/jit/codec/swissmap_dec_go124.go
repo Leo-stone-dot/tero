@@ -24,8 +24,11 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
+	"reflect"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/cloudwego/frugal/internal/defs"
 )
 
 // swissMapDecFastReady is set to true in init() only after strict runtime
@@ -35,10 +38,11 @@ import (
 var swissMapDecFastReady bool
 
 const (
-	swissDecCtrlEmpty = 0x80
-	swissDecBitsetLSB = 0x0101010101010101
-	swissDecBitsetMSB = 0x8080808080808080
-	swissMapBundleCap = 16
+	swissDecCtrlEmpty      = 0x80
+	swissDecBitsetLSB      = 0x0101010101010101
+	swissDecBitsetMSB      = 0x8080808080808080
+	swissMapBundleCap      = 16
+	swissMapSmallBundleCap = 8
 
 	swissMapFlagIndirectKey  = 1 << 2
 	swissMapFlagIndirectElem = 1 << 3
@@ -73,7 +77,43 @@ type swissMapBundle[K comparable, V any] struct {
 	grp swissDecGroup[K, V]
 }
 
-type swissMapBundleStrStr = swissMapBundle[string, string]
+type swissBundleSlab struct {
+	ssBundles []swissMapBundle[string, string]
+	ssPos     int
+	extra     *swissExtraBundles
+}
+
+type swissExtraBundles struct {
+	si64Bundles  []swissMapBundle[string, int64]
+	si64Pos      int
+	i64sBundles  []swissMapBundle[int64, string]
+	i64sPos      int
+	i64iBundles  []swissMapBundle[int64, int64]
+	i64iPos      int
+	spBundles    []swissMapBundle[string, unsafe.Pointer]
+	spPos        int
+	i64pBundles  []swissMapBundle[int64, unsafe.Pointer]
+	i64pPos      int
+	slsBundles   []swissMapBundle[string, []string]
+	slsPos       int
+	slpBundles   []swissMapBundle[string, []unsafe.Pointer]
+	slpPos       int
+	i64lpBundles []swissMapBundle[int64, []unsafe.Pointer]
+	i64lpPos     int
+}
+
+func (b *swissBundleSlab) getExtra() *swissExtraBundles {
+	if b.extra == nil {
+		b.extra = &swissExtraBundles{}
+	}
+	return b.extra
+}
+
+func (b *swissBundleSlab) reset() {
+	b.ssBundles = nil
+	b.ssPos = 0
+	b.extra = nil
+}
 
 // Mirror of internal/abi.Type (64-bit).
 type swissABIType struct {
@@ -289,6 +329,130 @@ func swissVerifyInteropI64I64(hasher func(unsafe.Pointer, uintptr) uintptr) bool
 	return len(m) == 0
 }
 
+func swissMapTypeFromReflect(rt reflect.Type) *swissMapType {
+	if rt == nil || rt.Kind() != reflect.Map {
+		return nil
+	}
+	e := (*eface)(unsafe.Pointer(&rt))
+	if e.data == nil {
+		return nil
+	}
+	return (*swissMapType)(e.data)
+}
+
+func swissVerifyConcreteLayout[K comparable, V any](mt *swissMapType, wantElemPtrBytes uintptr) bool {
+	if mt == nil || mt.Hasher == nil || mt.Group == nil || mt.Key == nil || mt.Elem == nil {
+		return false
+	}
+	var g swissDecGroup[K, V]
+	var slot swissDecSlot[K, V]
+	var k K
+	var v V
+	wantKeysOff := unsafe.Offsetof(g.slots)
+	wantKeyStride := unsafe.Sizeof(slot)
+	wantElemsOff := wantKeysOff + unsafe.Offsetof(slot.elem)
+	wantGroupSize := unsafe.Sizeof(g)
+	if wantKeysOff != 8 || unsafe.Offsetof(slot.elem) != unsafe.Sizeof(k) {
+		return false
+	}
+	return mt.Key.Size_ == unsafe.Sizeof(k) &&
+		mt.Elem.Size_ == unsafe.Sizeof(v) &&
+		mt.Elem.PtrBytes == wantElemPtrBytes &&
+		mt.KeysOff == 8 &&
+		mt.ElemsOff == wantElemsOff &&
+		mt.KeyStride == wantKeyStride &&
+		mt.ElemStride == mt.KeyStride &&
+		mt.GroupSize == 8+8*mt.KeyStride &&
+		mt.GroupSize == wantGroupSize &&
+		mt.Group.Size_ == mt.GroupSize &&
+		mt.Flags&(swissMapFlagIndirectKey|swissMapFlagIndirectElem) == 0
+}
+
+func swissVerifyMapDesc(rt reflect.Type, fast mapFastKind) bool {
+	if !swissMapDecFastReady {
+		return false
+	}
+	mt := swissMapTypeFromReflect(rt)
+	if mt == nil {
+		return false
+	}
+	switch fast {
+	case mapFastStrPtr:
+		return swissVerifyConcreteLayout[string, unsafe.Pointer](mt, unsafe.Sizeof(unsafe.Pointer(nil)))
+	case mapFastI64Ptr:
+		return swissVerifyConcreteLayout[int64, unsafe.Pointer](mt, unsafe.Sizeof(unsafe.Pointer(nil)))
+	case mapFastStrListStr:
+		return swissVerifyConcreteLayout[string, []string](mt, unsafe.Sizeof(unsafe.Pointer(nil)))
+	case mapFastStrListPtr:
+		return swissVerifyConcreteLayout[string, []unsafe.Pointer](mt, unsafe.Sizeof(unsafe.Pointer(nil)))
+	case mapFastI64ListPtr:
+		return swissVerifyConcreteLayout[int64, []unsafe.Pointer](mt, unsafe.Sizeof(unsafe.Pointer(nil)))
+	default:
+		return false
+	}
+}
+
+func swissVerifyInteropPtr(hasherStr, hasherI64 func(unsafe.Pointer, uintptr) uintptr) bool {
+	type ptrVal struct {
+		ID   int64
+		Name string
+	}
+	v1 := &ptrVal{ID: 1, Name: "one"}
+	v2 := &ptrVal{ID: 2, Name: "two"}
+	v3 := &ptrVal{ID: 3, Name: "three"}
+
+	// Verify map[string]*ptrVal interop using swissDecGroup[string, unsafe.Pointer].
+	bs := new(swissMapBundle[string, unsafe.Pointer])
+	bs.hdr.seed = uintptr(swissSeedCounter.Add(0x9e3779b97f4a7c15))
+	bs.hdr.dirPtr = unsafe.Pointer(&bs.grp)
+	ctrl := uint64(swissDecBitsetMSB)
+	filled := 0
+	ctrl, filled = swissInsertSmall(&bs.grp, ctrl, filled, "a", unsafe.Pointer(v1), bs.hdr.seed, hasherStr)
+	ctrl, filled = swissInsertSmall(&bs.grp, ctrl, filled, "b", unsafe.Pointer(v2), bs.hdr.seed, hasherStr)
+	ctrl, filled = swissInsertSmall(&bs.grp, ctrl, filled, "b", unsafe.Pointer(v3), bs.hdr.seed, hasherStr)
+	bs.grp.ctrls = ctrl
+	bs.hdr.used = uint64(filled)
+	rawS := unsafe.Pointer(&bs.hdr)
+	ms := *(*map[string]*ptrVal)(unsafe.Pointer(&rawS))
+	if len(ms) != 2 || ms["a"] != v1 || ms["b"] != v3 {
+		return false
+	}
+	for i := 0; i < 12; i++ {
+		ms[fmt.Sprintf("g%d", i)] = &ptrVal{ID: int64(i)}
+	}
+	if len(ms) != 14 || ms["a"] != v1 {
+		return false
+	}
+	clear(ms)
+	if len(ms) != 0 {
+		return false
+	}
+
+	// Verify map[int64][]*ptrVal interop using swissDecGroup[int64, []unsafe.Pointer].
+	bi := new(swissMapBundle[int64, []unsafe.Pointer])
+	bi.hdr.seed = uintptr(swissSeedCounter.Add(0x9e3779b97f4a7c15))
+	bi.hdr.dirPtr = unsafe.Pointer(&bi.grp)
+	ctrl = swissDecBitsetMSB
+	filled = 0
+	ctrl, filled = swissInsertSmall(&bi.grp, ctrl, filled, 10, []unsafe.Pointer{unsafe.Pointer(v1), unsafe.Pointer(v2)}, bi.hdr.seed, hasherI64)
+	ctrl, filled = swissInsertSmall(&bi.grp, ctrl, filled, 20, []unsafe.Pointer{unsafe.Pointer(v3)}, bi.hdr.seed, hasherI64)
+	bi.grp.ctrls = ctrl
+	bi.hdr.used = uint64(filled)
+	rawI := unsafe.Pointer(&bi.hdr)
+	mi := *(*map[int64][]*ptrVal)(unsafe.Pointer(&rawI))
+	if len(mi) != 2 || len(mi[10]) != 2 || mi[10][0] != v1 || mi[10][1] != v2 || len(mi[20]) != 1 || mi[20][0] != v3 {
+		return false
+	}
+	for i := int64(100); i < 112; i++ {
+		mi[i] = []*ptrVal{v1}
+	}
+	if len(mi) != 14 || mi[10][0] != v1 {
+		return false
+	}
+	clear(mi)
+	return len(mi) == 0
+}
+
 func init() {
 	if unsafe.Sizeof(swissMapHdr{}) != 48 {
 		return
@@ -331,6 +495,26 @@ func init() {
 	if !ok {
 		return
 	}
+	mtSPtr, ok := swissExtractMapType[string, unsafe.Pointer]()
+	if !ok {
+		return
+	}
+	mtI64Ptr, ok := swissExtractMapType[int64, unsafe.Pointer]()
+	if !ok {
+		return
+	}
+	mtSLStr, ok := swissExtractMapType[string, []string]()
+	if !ok {
+		return
+	}
+	mtSLPtr, ok := swissExtractMapType[string, []unsafe.Pointer]()
+	if !ok {
+		return
+	}
+	mtI64LPtr, ok := swissExtractMapType[int64, []unsafe.Pointer]()
+	if !ok {
+		return
+	}
 
 	// Verify h2(hash) == uint8(hash & 0x7f) against real runtime-constructed maps.
 	if !swissVerifyRealSmallH2(map[string]string{"a": "1", "b": "2", "c": "3"}, mtSS.Hasher) {
@@ -360,12 +544,31 @@ func init() {
 	if !swissVerifyRealSmallH2(map[int64]float64{1: 1.5, 2: 2.5}, mtI64F64.Hasher) {
 		return
 	}
+	var dummyA, dummyB int
+	if !swissVerifyRealSmallH2(map[string]unsafe.Pointer{"a": unsafe.Pointer(&dummyA), "b": unsafe.Pointer(&dummyB)}, mtSPtr.Hasher) {
+		return
+	}
+	if !swissVerifyRealSmallH2(map[int64]unsafe.Pointer{1: unsafe.Pointer(&dummyA), 2: unsafe.Pointer(&dummyB)}, mtI64Ptr.Hasher) {
+		return
+	}
+	if !swissVerifyRealSmallH2(map[string][]string{"a": {"x"}, "b": {"y"}}, mtSLStr.Hasher) {
+		return
+	}
+	if !swissVerifyRealSmallH2(map[string][]unsafe.Pointer{"a": {unsafe.Pointer(&dummyA)}, "b": {unsafe.Pointer(&dummyB)}}, mtSLPtr.Hasher) {
+		return
+	}
+	if !swissVerifyRealSmallH2(map[int64][]unsafe.Pointer{1: {unsafe.Pointer(&dummyA)}, 2: {unsafe.Pointer(&dummyB)}}, mtI64LPtr.Hasher) {
+		return
+	}
 
 	// Verify bidirectional runtime interop.
 	if !swissVerifyInteropStrStr(mtSS.Hasher) {
 		return
 	}
 	if !swissVerifyInteropI64I64(mtI64I64.Hasher) {
+		return
+	}
+	if !swissVerifyInteropPtr(mtSS.Hasher, mtI64I64.Hasher) {
 		return
 	}
 
@@ -408,6 +611,35 @@ func swissInsertSmall[K comparable, V any](
 	return ctrl, filled + 1
 }
 
+func swissAcquireSmallBatched[K comparable, V any](
+	slab *noscanSlab,
+	stash *reuseStash,
+	rtKey uintptr,
+	bundles *[]swissMapBundle[K, V],
+	pos *int,
+	batchCap int,
+) (unsafe.Pointer, *swissMapHdr, *swissDecGroup[K, V], bool) {
+	if stash != nil {
+		if raw := stash.popMap(rtKey); raw != nil {
+			hdr := (*swissMapHdr)(raw)
+			if hdr.dirLen == 0 && hdr.dirPtr != nil && hdr.used == 0 && hdr.writing == 0 {
+				return raw, hdr, (*swissDecGroup[K, V])(hdr.dirPtr), true
+			}
+			stash.pushMap(rtKey, raw)
+			return nil, nil, nil, false
+		}
+	}
+	if *pos >= len(*bundles) {
+		*bundles = make([]swissMapBundle[K, V], batchCap)
+		*pos = 0
+	}
+	b := &(*bundles)[*pos]
+	*pos++
+	b.hdr.seed = slab.nextSwissSeed()
+	b.hdr.dirPtr = unsafe.Pointer(&b.grp)
+	return unsafe.Pointer(&b.hdr), &b.hdr, &b.grp, true
+}
+
 func swissAcquireSmallStrStr(slab *noscanSlab, stash *reuseStash, rtKey uintptr) (unsafe.Pointer, *swissMapHdr, *swissDecGroup[string, string], bool) {
 	if stash != nil {
 		if raw := stash.popMap(rtKey); raw != nil {
@@ -419,12 +651,12 @@ func swissAcquireSmallStrStr(slab *noscanSlab, stash *reuseStash, rtKey uintptr)
 			return nil, nil, nil, false
 		}
 	}
-	if slab.ssBundlePos >= len(slab.ssBundles) {
-		slab.ssBundles = make([]swissMapBundleStrStr, swissMapBundleCap)
-		slab.ssBundlePos = 0
+	if slab.swiss.ssPos >= len(slab.swiss.ssBundles) {
+		slab.swiss.ssBundles = make([]swissMapBundle[string, string], swissMapBundleCap)
+		slab.swiss.ssPos = 0
 	}
-	b := &slab.ssBundles[slab.ssBundlePos]
-	slab.ssBundlePos++
+	b := &slab.swiss.ssBundles[slab.swiss.ssPos]
+	slab.swiss.ssPos++
 	b.hdr.seed = slab.nextSwissSeed()
 	b.hdr.dirPtr = unsafe.Pointer(&b.grp)
 	return unsafe.Pointer(&b.hdr), &b.hdr, &b.grp, true
@@ -528,7 +760,8 @@ func swissDecodeStrStrSmall(buf []byte, pos, cnt int, slab *noscanSlab, stash *r
 }
 
 func swissDecodeStrI64Small(buf []byte, pos, cnt int, vIsEnum bool, slab *noscanSlab, stash *reuseStash, rtKey uintptr) (unsafe.Pointer, int, bool, error) {
-	raw, hdr, grp, ok := swissAcquireSmall[string, int64](slab, stash, rtKey)
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, rtKey, &ex.si64Bundles, &ex.si64Pos, swissMapSmallBundleCap)
 	if !ok {
 		return nil, pos, false, nil
 	}
@@ -577,7 +810,8 @@ func swissDecodeStrI64Small(buf []byte, pos, cnt int, vIsEnum bool, slab *noscan
 }
 
 func swissDecodeI64I64Small(buf []byte, pos, cnt int, kIsEnum, vIsEnum bool, slab *noscanSlab, stash *reuseStash, rtKey uintptr) (unsafe.Pointer, int, bool) {
-	raw, hdr, grp, ok := swissAcquireSmall[int64, int64](slab, stash, rtKey)
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, rtKey, &ex.i64iBundles, &ex.i64iPos, swissMapSmallBundleCap)
 	if !ok {
 		return nil, pos, false
 	}
@@ -621,7 +855,8 @@ func swissDecodeI64I64Small(buf []byte, pos, cnt int, kIsEnum, vIsEnum bool, sla
 }
 
 func swissDecodeI64StrSmall(buf []byte, pos, cnt int, kIsEnum bool, slab *noscanSlab, stash *reuseStash, rtKey uintptr) (unsafe.Pointer, int, bool, error) {
-	raw, hdr, grp, ok := swissAcquireSmall[int64, string](slab, stash, rtKey)
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, rtKey, &ex.i64sBundles, &ex.i64sPos, swissMapSmallBundleCap)
 	if !ok {
 		return nil, pos, false, nil
 	}
@@ -805,4 +1040,350 @@ func swissDecodeI64F64Small(buf []byte, pos, cnt int, kIsEnum bool, slab *noscan
 	grp.ctrls = ctrl
 	hdr.used = uint64(filled)
 	return raw, pos, true
+}
+
+func swissDecodeStrPtrSmall(md *mapDesc, buf []byte, pos, cnt int, slab *noscanSlab, cur *decCtxBuf, depth int, stash *reuseStash) (unsafe.Pointer, int, bool, error) {
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, md.rtKey, &ex.spBundles, &ex.spPos, swissMapSmallBundleCap)
+	if !ok {
+		return nil, pos, false, nil
+	}
+	seed := hdr.seed
+	hasher := swissHashStr
+	ctrl := uint64(swissDecBitsetMSB)
+	filled := 0
+	if md.vBacking != nil {
+		vProg, err := md.resolveDecProg(false)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, pos, true, err
+		}
+		var vBase unsafe.Pointer
+		var vIdx int
+		vStride := md.v.V.S.Size()
+		child := cur.getChild(depth)
+		for i := 0; i < cnt; i++ {
+			k, p2, err := readStr(buf, pos, slab)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, p2, true, err
+			}
+			pos = p2
+			var ep unsafe.Pointer
+			if stash != nil {
+				ep = stash.popStruct(md.vStructKey)
+			}
+			if ep == nil {
+				if vBase == nil {
+					vBase = md.vBacking.alloc(cnt - i)
+					vIdx = 0
+				}
+				ep = unsafe.Add(vBase, uintptr(vIdx)*vStride)
+				vIdx++
+			}
+			consumed, err := runDecode(vProg, buf[pos:], ep, slab, child, depth+1, stash)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos + consumed, true, err
+			}
+			pos += consumed
+			ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, ep, seed, hasher)
+		}
+		grp.ctrls = ctrl
+		hdr.used = uint64(filled)
+		return raw, pos, true, nil
+	}
+	if md.v.T == defs.T_map {
+		for i := 0; i < cnt; i++ {
+			k, p2, err := readStr(buf, pos, slab)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, p2, true, err
+			}
+			pos = p2
+			var subMapPtr unsafe.Pointer
+			subMapPtr, pos, err = decodeMap(md.vMapDesc, buf, pos, slab, cur, depth, stash)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, err
+			}
+			ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, subMapPtr, seed, hasher)
+		}
+		grp.ctrls = ctrl
+		hdr.used = uint64(filled)
+		return raw, pos, true, nil
+	}
+	for i := 0; i < cnt; i++ {
+		k, p2, err := readStr(buf, pos, slab)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, p2, true, err
+		}
+		pos = p2
+		var vp unsafe.Pointer
+		vp, pos, err = decodePtrElem(md.v, buf, pos, slab, md.opts, cur, depth, stash)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, pos, true, err
+		}
+		ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, vp, seed, hasher)
+	}
+	grp.ctrls = ctrl
+	hdr.used = uint64(filled)
+	return raw, pos, true, nil
+}
+
+func swissDecodeI64PtrSmall(md *mapDesc, buf []byte, pos, cnt int, slab *noscanSlab, cur *decCtxBuf, depth int, stash *reuseStash) (unsafe.Pointer, int, bool, error) {
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, md.rtKey, &ex.i64pBundles, &ex.i64pPos, swissMapSmallBundleCap)
+	if !ok {
+		return nil, pos, false, nil
+	}
+	seed := hdr.seed
+	hasher := swissHashI64
+	ctrl := uint64(swissDecBitsetMSB)
+	filled := 0
+	kSize := 8
+	if md.kIsEnum {
+		kSize = 4
+	}
+	if md.vBacking != nil {
+		vProg, err := md.resolveDecProg(false)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, pos, true, err
+		}
+		var vBase unsafe.Pointer
+		var vIdx int
+		vStride := md.v.V.S.Size()
+		child := cur.getChild(depth)
+		for i := 0; i < cnt; i++ {
+			if pos+kSize > len(buf) {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, fmt.Errorf("frugal: unexpected EOF in map<i64:*struct>")
+			}
+			var k int64
+			if md.kIsEnum {
+				k = int64(int32(binary.BigEndian.Uint32(buf[pos:])))
+			} else {
+				k = int64(binary.BigEndian.Uint64(buf[pos:]))
+			}
+			pos += kSize
+			var ep unsafe.Pointer
+			if stash != nil {
+				ep = stash.popStruct(md.vStructKey)
+			}
+			if ep == nil {
+				if vBase == nil {
+					vBase = md.vBacking.alloc(cnt - i)
+					vIdx = 0
+				}
+				ep = unsafe.Add(vBase, uintptr(vIdx)*vStride)
+				vIdx++
+			}
+			consumed, err := runDecode(vProg, buf[pos:], ep, slab, child, depth+1, stash)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos + consumed, true, err
+			}
+			pos += consumed
+			ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, ep, seed, hasher)
+		}
+		grp.ctrls = ctrl
+		hdr.used = uint64(filled)
+		return raw, pos, true, nil
+	}
+	if md.v.T == defs.T_map {
+		for i := 0; i < cnt; i++ {
+			if pos+kSize > len(buf) {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, fmt.Errorf("frugal: unexpected EOF in map<i64:map>")
+			}
+			var k int64
+			if md.kIsEnum {
+				k = int64(int32(binary.BigEndian.Uint32(buf[pos:])))
+			} else {
+				k = int64(binary.BigEndian.Uint64(buf[pos:]))
+			}
+			pos += kSize
+			var subMapPtr unsafe.Pointer
+			var err error
+			subMapPtr, pos, err = decodeMap(md.vMapDesc, buf, pos, slab, cur, depth, stash)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, err
+			}
+			ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, subMapPtr, seed, hasher)
+		}
+		grp.ctrls = ctrl
+		hdr.used = uint64(filled)
+		return raw, pos, true, nil
+	}
+	for i := 0; i < cnt; i++ {
+		if pos+kSize > len(buf) {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, pos, true, fmt.Errorf("frugal: unexpected EOF in map<i64:ptr>")
+		}
+		var k int64
+		if md.kIsEnum {
+			k = int64(int32(binary.BigEndian.Uint32(buf[pos:])))
+		} else {
+			k = int64(binary.BigEndian.Uint64(buf[pos:]))
+		}
+		pos += kSize
+		var vp unsafe.Pointer
+		var err error
+		vp, pos, err = decodePtrElem(md.v, buf, pos, slab, md.opts, cur, depth, stash)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, pos, true, err
+		}
+		ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, vp, seed, hasher)
+	}
+	grp.ctrls = ctrl
+	hdr.used = uint64(filled)
+	return raw, pos, true, nil
+}
+
+func swissDecodeStrListStrSmall(buf []byte, pos, cnt int, slab *noscanSlab, stash *reuseStash, rtKey uintptr) (unsafe.Pointer, int, bool, error) {
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, rtKey, &ex.slsBundles, &ex.slsPos, swissMapSmallBundleCap)
+	if !ok {
+		return nil, pos, false, nil
+	}
+	seed := hdr.seed
+	hasher := swissHashStr
+	ctrl := uint64(swissDecBitsetMSB)
+	filled := 0
+	for i := 0; i < cnt; i++ {
+		k, p2, err := readStr(buf, pos, slab)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, p2, true, err
+		}
+		v, p3, err := readStrSlice(buf, p2, slab, stash)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, p3, true, err
+		}
+		ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, v, seed, hasher)
+		pos = p3
+	}
+	grp.ctrls = ctrl
+	hdr.used = uint64(filled)
+	return raw, pos, true, nil
+}
+
+func swissDecodeStrListPtrSmall(md *mapDesc, buf []byte, pos, cnt int, slab *noscanSlab, cur *decCtxBuf, depth int, stash *reuseStash) (unsafe.Pointer, int, bool, error) {
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, md.rtKey, &ex.slpBundles, &ex.slpPos, swissMapSmallBundleCap)
+	if !ok {
+		return nil, pos, false, nil
+	}
+	vProg, err := md.resolveDecProg(false)
+	if err != nil {
+		grp.ctrls = swissDecBitsetMSB
+		hdr.used = 0
+		return nil, pos, true, err
+	}
+	seed := hdr.seed
+	hasher := swissHashStr
+	ctrl := uint64(swissDecBitsetMSB)
+	filled := 0
+	child := cur.getChild(depth)
+	for i := 0; i < cnt; i++ {
+		k, p2, err := readStr(buf, pos, slab)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, p2, true, err
+		}
+		pos = p2
+		var list []unsafe.Pointer
+		list, pos, err = readPtrStructSlice(md, vProg, buf, pos, slab, child, depth, stash)
+		if err != nil {
+			grp.ctrls = ctrl
+			hdr.used = uint64(filled)
+			return nil, pos, true, err
+		}
+		ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, list, seed, hasher)
+	}
+	grp.ctrls = ctrl
+	hdr.used = uint64(filled)
+	return raw, pos, true, nil
+}
+
+func swissDecodeI64ListPtrSmall(md *mapDesc, buf []byte, pos, cnt int, slab *noscanSlab, cur *decCtxBuf, depth int, stash *reuseStash) (unsafe.Pointer, int, bool, error) {
+	ex := slab.swiss.getExtra()
+	raw, hdr, grp, ok := swissAcquireSmallBatched(slab, stash, md.rtKey, &ex.i64lpBundles, &ex.i64lpPos, swissMapSmallBundleCap)
+	if !ok {
+		return nil, pos, false, nil
+	}
+	vProg, err := md.resolveDecProg(false)
+	if err != nil {
+		grp.ctrls = swissDecBitsetMSB
+		hdr.used = 0
+		return nil, pos, true, err
+	}
+	seed := hdr.seed
+	hasher := swissHashI64
+	ctrl := uint64(swissDecBitsetMSB)
+	filled := 0
+	child := cur.getChild(depth)
+	if md.kIsEnum {
+		for i := 0; i < cnt; i++ {
+			if pos+4 > len(buf) {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, fmt.Errorf("frugal: unexpected EOF in map<enum:list<*struct>>")
+			}
+			k := int64(int32(binary.BigEndian.Uint32(buf[pos:])))
+			pos += 4
+			var list []unsafe.Pointer
+			list, pos, err = readPtrStructSlice(md, vProg, buf, pos, slab, child, depth, stash)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, err
+			}
+			ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, list, seed, hasher)
+		}
+	} else {
+		for i := 0; i < cnt; i++ {
+			if pos+8 > len(buf) {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, fmt.Errorf("frugal: unexpected EOF in map<i64:list<*struct>>")
+			}
+			k := int64(binary.BigEndian.Uint64(buf[pos:]))
+			pos += 8
+			var list []unsafe.Pointer
+			list, pos, err = readPtrStructSlice(md, vProg, buf, pos, slab, child, depth, stash)
+			if err != nil {
+				grp.ctrls = ctrl
+				hdr.used = uint64(filled)
+				return nil, pos, true, err
+			}
+			ctrl, filled = swissInsertSmall(grp, ctrl, filled, k, list, seed, hasher)
+		}
+	}
+	grp.ctrls = ctrl
+	hdr.used = uint64(filled)
+	return raw, pos, true, nil
 }

@@ -1364,8 +1364,9 @@ func (d *ReusableDecoder) Reset() {
 	}
 	d.slab.strBuf = nil
 	d.slab.strPos = 0
-	d.slab.ssBundles = nil
-	d.slab.ssBundlePos = 0
+	d.slab.ptrBuf = nil
+	d.slab.ptrPos = 0
+	d.slab.swiss.reset()
 	d.stash.reset()
 	d.ctx = decCtxBuf{}
 }

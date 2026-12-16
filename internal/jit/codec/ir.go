@@ -117,6 +117,7 @@ type mapDesc struct {
 	vIsEnum     bool
 	vElemIsEnum bool
 	vIsSet      bool
+	swissOK     bool
 	kFixed      int // wire bytes if fixed, else 0
 	vFixed      int // wire bytes if fixed, else 0
 	rt          reflect.Type
@@ -346,6 +347,7 @@ func newMapDesc(vt *defs.Type, o opts.Options) *mapDesc {
 		md.vStructKey = rtypeKey(md.v.V.V.S)
 		md.vListElemKey = rtypeKey(md.v.V.S)
 	}
+	md.swissOK = swissVerifyMapDesc(md.rt, md.fast)
 	return md
 }
 
