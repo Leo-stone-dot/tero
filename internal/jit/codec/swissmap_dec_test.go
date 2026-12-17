@@ -234,9 +234,10 @@ func TestSwissMapDecDuplicateKeys(t *testing.T) {
 	if _, err := DecodeObject(buf, &fastDst); err != nil {
 		t.Fatalf("DecodeObject fast dup: %v", err)
 	}
+	prevReady := swissMapDecFastReady
 	swissMapDecFastReady = false
 	_, err := DecodeObject(buf, &refDst)
-	swissMapDecFastReady = true
+	swissMapDecFastReady = prevReady
 	if err != nil {
 		t.Fatalf("DecodeObject ref dup: %v", err)
 	}
@@ -356,9 +357,10 @@ func TestSwissMapDecTruncatedErrorParity(t *testing.T) {
 	for cut := 1; cut < len(buf); cut += 7 {
 		var fastDst, refDst swissDecAllMaps
 		_, fastErr := DecodeObject(buf[:cut], &fastDst)
+		prevReady := swissMapDecFastReady
 		swissMapDecFastReady = false
 		_, refErr := DecodeObject(buf[:cut], &refDst)
-		swissMapDecFastReady = true
+		swissMapDecFastReady = prevReady
 		if (fastErr == nil) != (refErr == nil) {
 			t.Fatalf("cut=%d: fastErr=%v refErr=%v", cut, fastErr, refErr)
 		}

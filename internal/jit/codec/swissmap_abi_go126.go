@@ -1,10 +1,10 @@
-//go:build go1.26 && !race
+//go:build go1.27 && !race
 
 package codec
 
 import "unsafe"
 
-// Mirror of internal/abi.MapType (64-bit, Go 1.26+/1.27 interleaved layout).
+// Mirror of internal/abi.MapType (64-bit, Go 1.27+ interleaved layout).
 type swissMapType struct {
 	swissABIType
 	Key        *swissABIType
