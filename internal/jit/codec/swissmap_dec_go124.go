@@ -1,4 +1,4 @@
-//go:build go1.24 && !race
+//go:build (arm64 || amd64) && go1.24 && !race
 
 /*
  * Copyright 2026 CloudWeGo Authors
