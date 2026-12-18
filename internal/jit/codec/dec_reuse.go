@@ -1377,12 +1377,14 @@ type ReusableDecoder struct {
 
 // NewReusableDecoder creates a new ReusableDecoder with an initial 4 KiB arena.
 func NewReusableDecoder() *ReusableDecoder {
-	return &ReusableDecoder{
+	d := &ReusableDecoder{
 		slab: noscanSlab{
 			buf:      make([]byte, defaultSlabSize),
 			reusable: true,
 		},
 	}
+	d.ctx.init()
+	return d
 }
 
 // Reset releases the internal byte arena, string slot buffer, stash, and context buffers.
@@ -1399,6 +1401,7 @@ func (d *ReusableDecoder) Reset() {
 	d.slab.swiss.reset()
 	d.stash.reset()
 	d.ctx = decCtxBuf{}
+	d.ctx.init()
 }
 
 // DecodeObject deserializes buf into val (must be a non-nil pointer),
@@ -1435,6 +1438,9 @@ func (d *ReusableDecoder) DecodeObject(buf []byte, val interface{}) (int, error)
 	if d.slab.buf == nil {
 		d.slab.buf = make([]byte, defaultSlabSize)
 		d.slab.reusable = true
+	}
+	if d.ctx.ctx.WriteCap == 0 {
+		d.ctx.init()
 	}
 	d.slab.pos = 0
 	if d.slab.strPos > 0 {

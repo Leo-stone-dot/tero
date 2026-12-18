@@ -90,6 +90,7 @@ type decProg struct {
 	pgoCalls         atomic.Uint32 // Tier-0 sample counter (0 = Tier-1 done or ineligible)
 	pgoEligible      bool          // true for structs with >= 8 fields
 	hasFastStrStrMap bool          // true if prog has any JIT-inlineable map[string]string
+	usesStrSlab      bool          // true if JIT or deref/slice descriptors touch slab.strBuf
 }
 
 const (
@@ -116,6 +117,25 @@ func hasFastStrStrMap(maps []*mapDesc) bool {
 	}
 	for _, md := range maps {
 		if md.fast == mapFastStrStr && md.swissOK {
+			return true
+		}
+	}
+	return false
+}
+
+func computeUsesStrSlab(ir *decIR) bool {
+	for _, in := range ir.ins {
+		if in.op == dStrPtr || (in.op == dAllocSlice && in.aux == 1) {
+			return true
+		}
+	}
+	for i := range ir.derefTypes {
+		if ir.derefTypes[i].kind == derefString {
+			return true
+		}
+	}
+	for i := range ir.slices {
+		if ir.slices[i].kind == sliceAllocString {
 			return true
 		}
 	}
@@ -237,6 +257,7 @@ func resolveDecoder(elemKey uintptr, elemType reflect.Type, o opts.Options) (*de
 			opts:             o,
 			pgoEligible:      pgoElig,
 			hasFastStrStrMap: hasFastStrStrMap(ir.maps),
+			usesStrSlab:      computeUsesStrSlab(ir),
 		}, nil
 	})
 	return p, err
@@ -281,6 +302,7 @@ func PretouchDecoder(elemType reflect.Type, o opts.Options) (map[reflect.Type]st
 			opts:             o,
 			pgoEligible:      pgoElig,
 			hasFastStrStrMap: hasFastStrStrMap(ir.maps),
+			usesStrSlab:      computeUsesStrSlab(ir),
 		}, nil
 	})
 	return defers, err
@@ -371,26 +393,36 @@ func (s *noscanSlab) allocStrSlot() unsafe.Pointer {
 }
 
 type decCtxBuf struct {
-	ctx      vm.DecodeCtx
-	objs     []unsafe.Pointer
-	pendMaps [pendingSwissStrStrCap]pendingSwissStrStr
-	next     *decCtxBuf
+	next       *decCtxBuf
+	objs       []unsafe.Pointer
+	inlineObjs [inlineObjsCap]unsafe.Pointer
+	ctx        vm.DecodeCtx
+	pendMaps   [pendingSwissStrStrCap]pendingSwissStrStr
+}
+
+func (b *decCtxBuf) init() {
+	b.ctx.WritePtr = 0
+	b.ctx.WriteCap = vm.InlineWriteCap
+	b.ctx.StackPtr = 0
+	b.ctx.StackCap = vm.DecInlineStackCap
 }
 
 func (b *decCtxBuf) getChild(depth int) *decCtxBuf {
 	if depth < maxCachedCtxDepth {
 		if b.next == nil {
-			b.next = &decCtxBuf{}
+			c := &decCtxBuf{}
+			c.init()
+			b.next = c
 		}
 		return b.next
 	}
-	return &decCtxBuf{}
+	c := &decCtxBuf{}
+	c.init()
+	return c
 }
 
 func (b *decCtxBuf) releaseObjs(objs []unsafe.Pointer) {
-	for i := range objs {
-		objs[i] = nil
-	}
+	clearSlice(objs)
 	if cap(objs) <= maxPooledObjsCap {
 		b.objs = objs[:0]
 	} else {
@@ -398,38 +430,76 @@ func (b *decCtxBuf) releaseObjs(objs []unsafe.Pointer) {
 	}
 }
 
-var (
-	slabPool = sync.Pool{
-		New: func() interface{} {
-			return &noscanSlab{buf: make([]byte, defaultSlabSize)}
-		},
+//go:noinline
+func (b *decCtxBuf) growObjs(objs []unsafe.Pointer, p unsafe.Pointer) []unsafe.Pointer {
+	n := len(objs)
+	if cap(objs) == inlineObjsCap {
+		var dst []unsafe.Pointer
+		if cap(b.objs) >= inlineObjsCap*2 {
+			dst = b.objs[:n+1]
+		} else {
+			dst = make([]unsafe.Pointer, n+1, inlineObjsCap*2)
+		}
+		copy(dst, objs)
+		dst[n] = p
+		clearSlice(b.inlineObjs[:])
+		return dst
 	}
-	decCtxPool = sync.Pool{
-		New: func() interface{} {
-			return &decCtxBuf{}
-		},
+	newCap := cap(objs) * 2
+	if newCap < inlineObjsCap*2 {
+		newCap = inlineObjsCap * 2
 	}
-	decCtxRing   [32]atomic.Pointer[decCtxBuf]
-	decCtxCursor atomic.Uint64
-)
-
-func getDecCtx() (*decCtxBuf, uint64) {
-	slot := decCtxCursor.Load() & 31
-	if c := decCtxRing[slot].Swap(nil); c != nil {
-		return c, slot
-	}
-	slot = decCtxCursor.Add(1) & 31
-	if c := decCtxRing[slot].Swap(nil); c != nil {
-		return c, slot
-	}
-	return decCtxPool.Get().(*decCtxBuf), slot
+	dst := make([]unsafe.Pointer, n+1, newCap)
+	copy(dst, objs)
+	dst[n] = p
+	clearSlice(objs)
+	return dst
 }
 
-func putDecCtx(c *decCtxBuf, slot uint64) {
-	if decCtxRing[slot].CompareAndSwap(nil, c) {
+func (b *decCtxBuf) cleanup(objs []unsafe.Pointer, dynStack []vm.DecFrame) {
+	b.inlineObjs[0] = nil
+	if len(objs) == 2 && dynStack == nil {
+		b.inlineObjs[1] = nil
 		return
 	}
-	decCtxPool.Put(c)
+	if len(objs) > 1 || dynStack != nil {
+		b.cleanupSlow(objs, dynStack)
+	}
+}
+
+//go:noinline
+func (b *decCtxBuf) cleanupSlow(objs []unsafe.Pointer, dynStack []vm.DecFrame) {
+	if cap(objs) > inlineObjsCap {
+		b.releaseObjs(objs)
+	} else if len(objs) > 1 {
+		clearSlice(objs[1:])
+	}
+	if dynStack != nil {
+		b.ctx.StackPtr = 0
+		b.ctx.StackCap = vm.DecInlineStackCap
+	}
+}
+
+func decStackSlice(ctx *vm.DecodeCtx, dynStack []vm.DecFrame) []vm.DecFrame {
+	if dynStack != nil {
+		return dynStack
+	}
+	return ctx.InlineStack[:]
+}
+
+type decState struct {
+	slab   noscanSlab
+	ctxBuf decCtxBuf
+}
+
+var decStatePool = sync.Pool{
+	New: func() interface{} {
+		s := &decState{
+			slab: noscanSlab{buf: make([]byte, defaultSlabSize)},
+		}
+		s.ctxBuf.init()
+		return s
+	},
 }
 
 func (s *noscanSlab) ensure(need, align int) {
@@ -594,17 +664,15 @@ func DecodeObject(buf []byte, val interface{}) (int, error) {
 		return 0, DecodeError{reflect.PointerTo(prog.vt)}
 	}
 
-	slab := slabPool.Get().(*noscanSlab)
-	ctxBuf, ctxSlot := getDecCtx()
-	n, err := runDecode(prog, buf, data, slab, ctxBuf, 0, nil)
-	if err == nil && prog.pgoEligible {
+	st := decStatePool.Get().(*decState)
+	n, err := runDecode(prog, buf, data, &st.slab, &st.ctxBuf, 0, nil)
+	if err == nil && prog.pgoEligible && prog.pgoCalls.Load() < 64 {
 		if c := prog.pgoCalls.Add(1); c == 64 {
 			sample := append([]byte(nil), buf[:n]...)
 			go maybePromoteDecoderPGO(prog, ptrKey, sample)
 		}
 	}
-	putDecCtx(ctxBuf, ctxSlot)
-	slabPool.Put(slab)
+	decStatePool.Put(st)
 	runtime.KeepAlive(val)
 	runtime.KeepAlive(buf)
 	return n, err
@@ -685,6 +753,7 @@ func maybePromoteDecoderPGO(oldProg *decProg, ptrKey uintptr, frame []byte) {
 		opts:             oldProg.opts,
 		pgoEligible:      false,
 		hasFastStrStrMap: hasFastStrStrMap(ir.maps),
+		usesStrSlab:      computeUsesStrSlab(ir),
 	}
 	tier1.decSlabHint.Store(oldProg.decSlabHint.Load())
 	if rp := oldProg.reusePlan.Load(); rp != nil {
@@ -789,28 +858,8 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 		ctx.BufLen = 0
 	}
 
-	var inlineObjs [inlineObjsCap]unsafe.Pointer
-	inlineObjs[0] = root
-	objs := inlineObjs[:1]
-	var heapObjs []unsafe.Pointer
-	appendObj := func(p unsafe.Pointer) uint32 {
-		idx := uint32(len(objs))
-		if heapObjs == nil && len(objs) < inlineObjsCap {
-			objs = append(objs, p)
-			return idx
-		}
-		if heapObjs == nil {
-			if cur.objs != nil && cap(cur.objs) >= inlineObjsCap+1 {
-				heapObjs = append(cur.objs[:0], objs...)
-			} else {
-				heapObjs = make([]unsafe.Pointer, len(objs), inlineObjsCap*2)
-				copy(heapObjs, objs)
-			}
-		}
-		heapObjs = append(heapObjs, p)
-		objs = heapObjs
-		return idx
-	}
+	cur.inlineObjs[0] = root
+	objs := cur.inlineObjs[:1]
 
 	slabBase := unsafe.Pointer(unsafe.SliceData(slab.buf))
 	ctx.IC = 0
@@ -818,25 +867,16 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 	ctx.ObjIdx = 0
 	ctx.ObjOff = 0
 	ctx.ST = 0
-	ctx.ResumeOff = 0
 	ctx.SlabPtr = uintptr(slabBase)
 	ctx.SlabPos = int64(slab.pos)
 	ctx.SlabCap = int64(len(slab.buf))
-	ctx.WritePtr = 0
 	ctx.WriteLen = 0
-	// StackPtr == 0 tells JIT to derive InlineStack & InlineWrites directly from CTX (stack-move safe!).
-	ctx.WriteCap = vm.InlineWriteCap
-	ctx.Tag = 0
-	ctx.Arg0 = 0
-	ctx.Arg1 = 0
-	ctx.Arg2 = 0
-	ctx.ErrCode = 0
-	ctx.StackPtr = 0
-	ctx.StackCap = vm.DecInlineStackCap
 	ctx.LoopBudget = vm.DefaultLoopBudget
 	ctx.ArenaPtr = 0
 	ctx.ArenaUsed = 0
-	syncStrSlabCtx(ctx, slab)
+	if prog.usesStrSlab {
+		syncStrSlabCtx(ctx, slab)
+	}
 	if prog.hasFastStrStrMap {
 		if stash == nil {
 			syncMapSlabCtx(ctx, slab)
@@ -857,13 +897,6 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 	var reqStack []multiReqState
 	var arenaBase unsafe.Pointer
 
-	getStackSlice := func() []vm.DecFrame {
-		if dynStack != nil {
-			return dynStack
-		}
-		return ctx.InlineStack[:]
-	}
-
 	pc := prog.entryPC
 	for {
 		exit := vm.Enter(pc, unsafe.Pointer(ctx))
@@ -878,7 +911,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			commitPtrWrites(ctx, objs, slab, slabBase, bufBase, arenaBase)
 		}
 		slab.pos = int(ctx.SlabPos)
-		slab.strPos = int(ctx.StrSlabPos >> 4)
+		if prog.usesStrSlab {
+			slab.strPos = int(ctx.StrSlabPos >> 4)
+		}
 		if prog.hasFastStrStrMap && stash == nil {
 			syncMapSlabPosFromCtx(ctx, slab)
 			if ctx.PendMapPos != 0 {
@@ -892,17 +927,18 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 		switch exit {
 		case vm.ExitDone:
 			ic := int(ctx.IC)
-			if heapObjs != nil {
-				cur.releaseObjs(heapObjs)
+			cur.inlineObjs[0] = nil
+			if len(objs) == 2 && dynStack == nil {
+				cur.inlineObjs[1] = nil
+			} else if len(objs) > 1 || dynStack != nil {
+				cur.cleanupSlow(objs, dynStack)
 			}
 			return ic, nil
 
 		case vm.ExitError:
 			ic := int(ctx.IC)
 			err := decodeErrFromCtx(prog, ctx)
-			if heapObjs != nil {
-				cur.releaseObjs(heapObjs)
-			}
+			cur.cleanup(objs, dynStack)
 			return ic, err
 
 		case vm.ExitYield:
@@ -914,15 +950,13 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			if newCap > defs.StackSize {
 				if int(ctx.StackCap) >= defs.StackSize {
 					ic := int(ctx.IC)
-					if heapObjs != nil {
-						cur.releaseObjs(heapObjs)
-					}
+					cur.cleanup(objs, dynStack)
 					return ic, fmt.Errorf("frugal: decoder stack overflow")
 				}
 				newCap = defs.StackSize
 			}
 			ns := make([]vm.DecFrame, newCap)
-			copy(ns, getStackSlice()[:ctx.ST])
+			copy(ns, decStackSlice(ctx, dynStack)[:ctx.ST])
 			dynStack = ns
 			ctx.StackPtr = uintptr(unsafe.Pointer(&dynStack[0]))
 			ctx.StackCap = int64(len(dynStack))
@@ -1039,7 +1073,13 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				ctx.ObjIdx = vm.ObjArena
 				ctx.ObjOff = uint32(dd.arenaOff)
 			} else {
-				idx := appendObj(p)
+				idx := uint32(len(objs))
+				if int(idx) < cap(objs) {
+					objs = objs[:idx+1]
+					objs[idx] = p
+				} else {
+					objs = cur.growObjs(objs, p)
+				}
 				ctx.WP = uintptr(p)
 				if wasNil {
 					idx |= vm.ObjFreshBit
@@ -1055,13 +1095,11 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			rem := len(buf) - int(ctx.IC)
 			if cnt < 0 || cnt > rem {
 				ic := int(ctx.IC)
-				if heapObjs != nil {
-					cur.releaseObjs(heapObjs)
-				}
+				cur.cleanup(objs, dynStack)
 				return ic, fmt.Errorf("frugal: declared list size %d exceeds remaining buffer %d", cnt, rem)
 			}
 			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
-			stk := getStackSlice()
+			stk := decStackSlice(ctx, dynStack)
 			top := &stk[ctx.ST-1]
 			if cnt == 0 {
 				// Non-nil empty slice with zero heap allocations.
@@ -1118,9 +1156,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 						elemProg, err := sd.resolveElemProg(prog.opts)
 						if err != nil {
 							ic := int(ctx.IC)
-							if heapObjs != nil {
-								cur.releaseObjs(heapObjs)
-							}
+							cur.cleanup(objs, dynStack)
 							return ic, err
 						}
 						ptrsData, ptrsCap := stash.popSlice(sd.elemKey, cnt)
@@ -1146,9 +1182,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 							consumed, err := runDecode(elemProg, buf[ctx.IC:], ep, slab, childCtx, depth+1, stash)
 							if err != nil {
 								ic := int(ctx.IC)
-								if heapObjs != nil {
-									cur.releaseObjs(heapObjs)
-								}
+								cur.cleanup(objs, dynStack)
 								return ic + consumed, err
 							}
 							ctx.IC += int64(consumed)
@@ -1162,7 +1196,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 						ctx.SlabPtr = uintptr(slabBase)
 						ctx.SlabPos = int64(slab.pos)
 						ctx.SlabCap = int64(len(slab.buf))
-						syncStrSlabCtx(ctx, slab)
+						if prog.usesStrSlab {
+							syncStrSlabCtx(ctx, slab)
+						}
 						top.Counter = 0
 						decodedInGo = true
 					} else {
@@ -1214,7 +1250,13 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 					sh.cap = capN
 				}
 				if !decodedInGo {
-					idx := appendObj(elemBase)
+					idx := uint32(len(objs))
+					if int(idx) < cap(objs) {
+						objs = objs[:idx+1]
+						objs[idx] = elemBase
+					} else {
+						objs = cur.growObjs(objs, elemBase)
+					}
 					ctx.WP = uintptr(elemBase)
 					if fresh {
 						idx |= vm.ObjFreshBit
@@ -1231,9 +1273,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			dst := unsafe.Add(resolveObjBase(objs, slab, arenaBase, ctx.ObjIdx), uintptr(ctx.ObjOff))
 			raw, newIC, err := decodeMap(md, buf, int(ctx.IC), slab, cur, depth, stash)
 			if err != nil {
-				if heapObjs != nil {
-					cur.releaseObjs(heapObjs)
-				}
+				cur.cleanup(objs, dynStack)
 				return newIC, err
 			}
 			*(*unsafe.Pointer)(dst) = raw
@@ -1245,7 +1285,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				ctx.SlabCap = int64(len(slab.buf))
 			}
 			ctx.SlabPos = int64(slab.pos)
-			if len(slab.strBuf) > 0 && (uintptr(unsafe.Pointer(unsafe.SliceData(slab.strBuf))) != ctx.StrSlabPtr || int64(slab.strPos)*16 != ctx.StrSlabPos) {
+			if prog.usesStrSlab && len(slab.strBuf) > 0 && (uintptr(unsafe.Pointer(unsafe.SliceData(slab.strBuf))) != ctx.StrSlabPtr || int64(slab.strPos)*16 != ctx.StrSlabPos) {
 				syncStrSlabCtx(ctx, slab)
 			}
 			if prog.hasFastStrStrMap && stash == nil {
@@ -1262,9 +1302,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 				child, err = resolveDecoder(rtypeKey(dt), dt, prog.opts)
 				if err != nil {
 					ic := int(ctx.IC)
-					if heapObjs != nil {
-						cur.releaseObjs(heapObjs)
-					}
+					cur.cleanup(objs, dynStack)
 					return ic, err
 				}
 				prog.deferProgs[idx].Store(child)
@@ -1273,9 +1311,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			consumed, err := runDecode(child, buf[ctx.IC:], dst, slab, cur.getChild(depth), depth+1, stash)
 			if err != nil {
 				ic := int(ctx.IC)
-				if heapObjs != nil {
-					cur.releaseObjs(heapObjs)
-				}
+				cur.cleanup(objs, dynStack)
 				return ic + consumed, err
 			}
 			ctx.IC += int64(consumed)
@@ -1283,7 +1319,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			ctx.SlabPtr = uintptr(slabBase)
 			ctx.SlabPos = int64(slab.pos)
 			ctx.SlabCap = int64(len(slab.buf))
-			syncStrSlabCtx(ctx, slab)
+			if prog.usesStrSlab {
+				syncStrSlabCtx(ctx, slab)
+			}
 			if prog.hasFastStrStrMap && stash == nil {
 				syncMapSlabCtx(ctx, slab)
 			}
@@ -1292,9 +1330,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 		case vm.ExitSkipField:
 			newIC, err := skipValue(buf, int(ctx.IC), defs.Tag(ctx.Tag))
 			if err != nil {
-				if heapObjs != nil {
-					cur.releaseObjs(heapObjs)
-				}
+				cur.cleanup(objs, dynStack)
 				return newIC, err
 			}
 			ctx.IC = int64(newIC)
@@ -1303,9 +1339,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 		case vm.ExitSkipStruct:
 			newIC, err := skipValue(buf, int(ctx.IC), defs.T_struct)
 			if err != nil {
-				if heapObjs != nil {
-					cur.releaseObjs(heapObjs)
-				}
+				cur.cleanup(objs, dynStack)
 				return newIC, err
 			}
 			ctx.IC = int64(newIC)
@@ -1337,9 +1371,7 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 			for _, id := range rd.reqIDs {
 				if !top.seen[id] {
 					ic := int(ctx.IC)
-					if heapObjs != nil {
-						cur.releaseObjs(heapObjs)
-					}
+					cur.cleanup(objs, dynStack)
 					return ic, fmt.Errorf("frugal: missing required field %d for type %s", id, rd.structType)
 				}
 			}
