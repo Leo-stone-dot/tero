@@ -2,7 +2,9 @@ package codec_test
 
 import (
 	"reflect"
+	"runtime"
 	"testing"
+	"unsafe"
 
 	"github.com/cloudwego/frugal"
 )
@@ -49,5 +51,76 @@ func TestReusableDecoder_GenericMapListPtrStruct(t *testing.T) {
 		if !reflect.DeepEqual(src, dst) {
 			t.Fatalf("iter %d mismatch:\ngot  %+v\nwant %+v", i, dst, src)
 		}
+	}
+}
+
+type reuse480Leaf struct {
+	ID   int64  `frugal:"1,default,i64"`
+	Name string `frugal:"2,default,string"`
+	pad  [57]int64
+}
+
+type reuse480Root struct {
+	Items []*reuse480Leaf `frugal:"1,default,list<reuse480Leaf>"`
+}
+
+func TestReusableDecoder_AdjacentIndividualPtrStructsNoZombie(t *testing.T) {
+	// Allocate individual *reuse480Leaf objects until we find 2 adjacent in the same Go span.
+	elemSz := unsafe.Sizeof(reuse480Leaf{})
+	seen := make(map[uintptr]*reuse480Leaf, 64)
+	var pair []*reuse480Leaf
+	for i := 0; i < 512 && pair == nil; i++ {
+		p := &reuse480Leaf{ID: int64(i), Name: "x"}
+		addr := uintptr(unsafe.Pointer(p))
+		if prev, ok := seen[addr-elemSz]; ok {
+			pair = []*reuse480Leaf{prev, p}
+			break
+		}
+		if next, ok := seen[addr+elemSz]; ok {
+			pair = []*reuse480Leaf{p, next}
+			break
+		}
+		seen[addr] = p
+	}
+	if pair == nil {
+		t.Skip("could not find two adjacent heap allocations")
+	}
+	// Drop the map so pair[0] and pair[1] are the ONLY references to these two objects.
+	seen = nil
+
+	want := &reuse480Root{
+		Items: []*reuse480Leaf{
+			{ID: 101, Name: "first"},
+			{ID: 202, Name: "second"},
+		},
+	}
+	wire, err := frugal.AppendObject(nil, want)
+	if err != nil {
+		t.Fatalf("AppendObject: %v", err)
+	}
+
+	dec := frugal.NewReusableDecoder()
+	// Pre-populate dst with two separately-allocated adjacent objects.
+	dst := &reuse480Root{Items: pair}
+	pair = nil
+
+	// Call 1: harvests dst.Items; if mistaken for a single contiguous backing,
+	// pair[1] loses its only GC root!
+	if _, err := dec.DecodeObject(wire, dst); err != nil {
+		t.Fatalf("DecodeObject 1: %v", err)
+	}
+	runtime.GC()
+	runtime.GC()
+
+	// Call 2: re-decodes and triggers GC again; if pair[1] was freed and resurrected,
+	// runtime.GC() / checkptr=2 crashes immediately with "found pointer to free object".
+	if _, err := dec.DecodeObject(wire, dst); err != nil {
+		t.Fatalf("DecodeObject 2: %v", err)
+	}
+	runtime.GC()
+	runtime.GC()
+
+	if !reflect.DeepEqual(want, dst) {
+		t.Fatalf("mismatch:\ngot  %+v\nwant %+v", dst, want)
 	}
 }

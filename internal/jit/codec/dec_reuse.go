@@ -67,11 +67,18 @@ type seenEntry struct {
 	gen uint32
 }
 
+type knownBacking struct {
+	base uintptr
+	cap  int
+}
+
 type reuseStash struct {
 	maps          []mapBucket
 	slices        []sliceBucket
 	backings      []sliceBucket
 	structs       []structBucket
+	prevBackings  []knownBacking
+	curBackings   []knownBacking
 	totalMaps     int
 	totalSlices   int
 	totalBackings int
@@ -91,6 +98,22 @@ func (s *reuseStash) nextGen() {
 	if s.gen == 0 {
 		clearSlice(s.seen[:])
 		s.gen = 1
+	}
+	s.prevBackings, s.curBackings = s.curBackings, s.prevBackings[:0]
+}
+
+func (s *reuseStash) knownBackingCap(addr uintptr) int {
+	for i := range s.prevBackings {
+		if s.prevBackings[i].base == addr {
+			return s.prevBackings[i].cap
+		}
+	}
+	return 0
+}
+
+func (s *reuseStash) recordActiveBacking(base uintptr, c int) {
+	if len(s.curBackings) < maxStashSlices && c >= 2 {
+		s.curBackings = append(s.curBackings, knownBacking{base: base, cap: c})
 	}
 }
 
@@ -256,9 +279,9 @@ func (s *reuseStash) pushBacking(elemRT uintptr, data unsafe.Pointer, c int, ele
 	s.totalBackings++
 }
 
-func (s *reuseStash) popBacking(elemRT uintptr, minCap int) unsafe.Pointer {
+func (s *reuseStash) popBacking(elemRT uintptr, minCap int) (unsafe.Pointer, int) {
 	if s.totalBackings == 0 {
-		return nil
+		return nil, 0
 	}
 	for i := range s.backings {
 		if s.backings[i].elemRT == elemRT {
@@ -271,13 +294,13 @@ func (s *reuseStash) popBacking(elemRT uintptr, minCap int) unsafe.Pointer {
 					items[last] = sliceItem{}
 					s.backings[i].items = items[:last]
 					s.totalBackings--
-					return it.data
+					return it.data, it.cap
 				}
 			}
-			return nil
+			return nil, 0
 		}
 	}
-	return nil
+	return nil, 0
 }
 
 func (s *reuseStash) popSlice(elemRT uintptr, minCap int) (unsafe.Pointer, int) {
@@ -407,6 +430,8 @@ func (s *reuseStash) reset() {
 	s.slices = nil
 	s.backings = nil
 	s.structs = nil
+	s.prevBackings = nil
+	s.curBackings = nil
 }
 
 // --- Lazy Reuse Plan Compilation ---
@@ -1215,10 +1240,15 @@ func harvestFields(plan *reusePlan, base unsafe.Pointer, stash *reuseStash, dept
 					s := unsafe.Slice((*unsafe.Pointer)(hdr.data), hdr.len)
 					sub := f.subPlan
 					elemSz := sub.size
-					// Fast path: if all elements form a single contiguous backing array
-					// (as allocated by Tero's ExitAllocSlice), preserve it intact so
-					// the next DecodeReuse runs ONE tight JIT loop instead of N recursive calls!
-					contiguous := len(s) >= 2 && s[0] != nil && elemSz > 0 && stash.totalBackings < maxStashSlices
+					// Fast path: ONLY preserve as a contiguous backing array if s[0] is a
+					// verified contiguous backing handed out by this ReusableDecoder in the
+					// previous call (prevents mistaking adjacent individual new(T) objects
+					// in the same Go heap span for a single contiguous array!).
+					knownCap := 0
+					if len(s) >= 2 && s[0] != nil && elemSz > 0 && stash.totalBackings < maxStashSlices {
+						knownCap = stash.knownBackingCap(uintptr(s[0]))
+					}
+					contiguous := knownCap >= len(s)
 					if contiguous {
 						baseAddr := uintptr(s[0])
 						for j := 1; j < len(s); j++ {
@@ -1228,7 +1258,7 @@ func harvestFields(plan *reusePlan, base unsafe.Pointer, stash *reuseStash, dept
 							}
 						}
 					}
-					if contiguous && !stash.overlapsSlice(s[0], len(s), elemSz) {
+					if contiguous && !stash.overlapsSlice(s[0], knownCap, elemSz) {
 						allUnseen := true
 						seenCount := 0
 						for j := 0; j < len(s); j++ {

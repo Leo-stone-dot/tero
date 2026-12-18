@@ -1110,8 +1110,9 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 					sh.cap = capN
 				case sliceAllocPtrStruct:
 					var reusedBacking unsafe.Pointer
+					var reusedCap int
 					if stash != nil {
-						reusedBacking = stash.popBacking(sd.backingElemKey, cnt)
+						reusedBacking, reusedCap = stash.popBacking(sd.backingElemKey, cnt)
 					}
 					if reusedBacking == nil && stash != nil && stash.hasStruct(sd.backingElemKey) {
 						elemProg, err := sd.resolveElemProg(prog.opts)
@@ -1168,8 +1169,13 @@ func runDecode(prog *decProg, buf []byte, root unsafe.Pointer, slab *noscanSlab,
 						// Batch-allocate ONE contiguous backing array (or reuse contiguous stashed backing!)
 						// plus native []unsafe.Pointer (GC-identical to []*SubStruct: 0 garbage SliceHeader).
 						backingPtr := reusedBacking
+						backingCap := reusedCap
 						if backingPtr == nil {
 							backingPtr = sd.backing.alloc(cnt)
+							backingCap = cnt
+						}
+						if stash != nil && backingCap >= 2 {
+							stash.recordActiveBacking(uintptr(backingPtr), backingCap)
 						}
 						var ptrsData unsafe.Pointer
 						var ptrsCap int
